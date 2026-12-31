@@ -51,6 +51,8 @@ mod hd_import;
 mod hd_locate;
 #[cfg(target_os = "android")]
 mod setup;
+#[cfg(target_os = "android")]
+mod compressed;
 #[cfg(any(target_os = "android", test))]
 mod setup_game;
 #[cfg(any(target_os = "android", test))]

@@ -24,7 +24,8 @@
 //! common ones, at rest, and its textures stand in for the common ones of the same name
 //! (Ultra Moon's common logo is a blank, replaced in each language). Billboard modes face +Z at their
 //! world position. Unsupported material targets retain rest values, fog is
-//! ignored, and lighting uses a fixed white front-upper-left light (0.6 ambient).
+//! ignored. Fragment lighting comes from the banner's own light where it can be reproduced (banner_model/light.rs);
+//! otherwise lighting is a fixed white front-upper-left light (0.6 ambient).
 //! Cube textures use their +Z face; camera cube and sphere environment maps take
 //! their coordinates from the surface normal; unresolved named textures use white.
 //! Projection and shadow mapping, morphs, unsupported
@@ -41,6 +42,7 @@ mod formats;
 #[allow(dead_code)]
 #[path = "../../exalt-mods/src/feet/model.rs"]
 mod model;
+mod light;
 
 use std::collections::HashMap;
 use formats::Blob;
@@ -262,6 +264,14 @@ impl Coordinator {
     }
 }
 struct Material { textures: [Option<usize>;3], coords: [Coordinator;3], wraps: [[u32;2];3], tev: TexEnv, direct: bool, lighting: bool, blend: u8, depth_write: bool, depth_always: bool }
+/// Where each combiner stage's registers start.
+const STAGE_REGISTERS: [usize;6]=[0xc0,0xc8,0xd0,0xd8,0xf0,0xf8];
+/// A material's combiner stage as the GPU's registers: sources, operands, operations, constant color, scales.
+fn stage_registers(r: &Reader, material: usize, stage: usize) -> Result<[u32;5]> {
+    let s=r.ptr(material+0x288)?+44+stage*28;let constant=r.u(s)? as usize;
+    require(constant<6,"bad combiner constant")?;
+    Ok([r.u(s+4)?,r.u(s+12)?,r.u(s+16)?,r.u(material+0xd4+20+constant*4)?,r.u(s+24)?])
+}
 fn material(r: &Reader, at: usize, names: &[String], animation: &[Track]) -> Result<Material> {
     require(r.bytes(at+4,4)?==b"MTOB","bad material")?;
     r.bytes(at,0x2d4)?;
@@ -312,10 +322,8 @@ fn material(r: &Reader, at: usize, names: &[String], animation: &[Track]) -> Res
     // A product with exactly one texture and at most one primary-color factor
     // can keep the original texture and interpolate its color on the vertices.
     let mut factors=[[0u32,1u32];2];
-    for (i,base) in [0xc0,0xc8,0xd0,0xd8,0xf0,0xf8].into_iter().enumerate() {
-        let s=fs+44+i*28;let constant=r.u(s)? as usize;
-        require(constant<6,"bad combiner constant")?;
-        let words=[r.u(s+4)?,r.u(s+12)?,r.u(s+16)?,r.u(at+0xd4+20+constant*4)?,r.u(s+24)?];
+    for (i,base) in STAGE_REGISTERS.into_iter().enumerate() {
+        let words=stage_registers(r,at,i)?;
         for shift in [0,16] {
             let op=(words[2]>>shift)&0xffff;
             require(op<=9 && (words[4]>>shift)&0xffff<=2,"unsupported combiner operation")?;
@@ -436,7 +444,8 @@ fn skinned(p: [f32;3], indices: &[i64], weights: Option<&[f64]>, palette: &[u32]
     Ok(point(skin_matrix(indices,weights,palette,mode,pose,bones)?,p))
 }
 // Inverse-transpose normal transform, including nonuniform model/bone scale.
-fn fixed_light(m: Matrix, n: [f32;3]) -> Result<f32> {
+/// A model-space normal carried through `m`: unit length, or zero where it has none.
+fn world_normal(m: Matrix, n: [f32;3]) -> Result<[f32;3]> {
     let cross=|a:[f32;3],b:[f32;3]| [a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
     let cols: [[f32;3];3]=std::array::from_fn(|i|std::array::from_fn(|j|m[j][i]));
     let co=[cross(cols[1],cols[2]),cross(cols[2],cols[0]),cross(cols[0],cols[1])];
@@ -444,9 +453,11 @@ fn fixed_light(m: Matrix, n: [f32;3]) -> Result<f32> {
     let normal: [f32;3]=std::array::from_fn(|i|(0..3).map(|j|co[j][i]*n[j]).sum::<f32>()*det.signum());
     let length=normal.iter().map(|v|v*v).sum::<f32>().sqrt();
     require(length.is_finite(),"nonfinite lighting normal")?;
-    if length<1e-8 {return Ok(0.6);}
-    let diffuse=(-normal[0]+normal[1]+2.*normal[2])/(6f32.sqrt()*length);
-    Ok(0.6+0.4*diffuse.clamp(0.,1.))
+    Ok(if length<1e-8 {[0.;3]} else {normal.map(|v|v/length)})
+}
+fn fixed_light(normal: [f32;3]) -> f32 {
+    let diffuse=(-normal[0]+normal[1]+2.*normal[2])/6f32.sqrt();
+    0.6+0.4*diffuse.clamp(0.,1.)
 }
 
 fn camera(r: &Reader, at: usize) -> Result<Camera> {
@@ -573,7 +584,11 @@ fn read_scene(bytes: &[u8], regional: &[Vec<u8>]) -> Result<Scene> {
         placed.extend(regional_models.into_iter().map(|(name,m)|(region,name,m,false)));
     }
     let mut scene=Scene{textures,meshes:vec![],camera,models:placed.len(),bones:0,animated:0};
-    for (r,model_name,m,common) in placed {
+    let lit_models: Vec<_>=placed.iter().map(|&(r,_,m,_)|(r,m)).collect();
+    let surfaces=light::surfaces(&r,data,&lit_models,scene.camera.as_ref()).unwrap_or_else(|e| {
+        log::info!("Banner lighting: {e}; using the fixed light");lit_models.iter().map(|_|HashMap::new()).collect()
+    });
+    for ((r,model_name,m,common),surfaces) in placed.into_iter().zip(&surfaces) {
         let (visible,skeletal,material_tracks)=if common {(&visible,&skeletal[..],&material_tracks[..])} else {(&none,&[][..],&[][..])};
         require(r.bytes(m+4,4)?==b"CMDL","bad model")?;r.bytes(m,0xe0)?;
         require(r.u(m+0x20)?==0,"child models not supported")?;
@@ -615,6 +630,7 @@ fn read_scene(bytes: &[u8], regional: &[Vec<u8>]) -> Result<Scene> {
             }
             let mat_at=materials.get(r.u(me+0x1c)? as usize).ok_or("material index")?.1;
             let mat=material(&r,mat_at,&names,material_tracks)?;
+            let surface=surfaces.get(&mat_at);
             let shape=*shapes.get(r.u(me+0x18)? as usize).ok_or("shape index")?;
             let offset:[f32;3]=r.floats(shape+0x20)?;
             let (v,subs,modes,fixed)=geometry(&r,shape)?;
@@ -624,7 +640,7 @@ fn read_scene(bytes: &[u8], regional: &[Vec<u8>]) -> Result<Scene> {
             for (sub,mode) in subs.into_iter().zip(modes) {
                 if sub.triangles.is_empty() {continue;}
                 let mut mesh=Mesh{texture:-1,blend:mat.blend,depth_write:mat.depth_write,depth_always:mat.depth_always,vertices:vec![],indices:vec![],order:(r.u(m+0xdc)?,(flags>>8) as u8)};
-                let mut remap=HashMap::new();let mut colors=vec![];let mut uvs=vec![];
+                let mut remap=HashMap::new();let mut colors=vec![];let mut uvs=vec![];let mut normals=vec![];
                 for source in sub.triangles.into_iter().flatten() {
                     let index=if let Some(&index)=remap.get(&source) {index} else {
                         let p=std::array::from_fn(|k| v.position[source][k] as f32+offset[k]);
@@ -637,8 +653,9 @@ fn read_scene(bytes: &[u8], regional: &[Vec<u8>]) -> Result<Scene> {
                         require(color.iter().all(|c|(0.0..=1.0).contains(c)),"vertex color outside normalized range")?;
                         if mat.lighting {
                             let n=attribute(&r,&v,&fixed,1,source,[0.,0.,1.,0.])?;
-                            let light=fixed_light(skin,[n[0],n[1],n[2]])?;
-                            for c in &mut color[..3] {*c*=light;}
+                            let n=world_normal(skin,[n[0],n[1],n[2]])?;
+                            // fragment lighting reads the normal per texel and leaves the vertex color alone
+                            if surface.is_some() {normals.push(n);} else {for c in &mut color[..3] {*c*=fixed_light(n);}}
                         }
                         let mut uv=[[0.;2];3];
                         for unit in 0..3 {if mat.textures[unit].is_some() {
@@ -671,15 +688,16 @@ fn read_scene(bytes: &[u8], regional: &[Vec<u8>]) -> Result<Scene> {
                 require(budget<=LIMIT,"geometry exceeds 8 MiB")?;
                 if mat.direct && mat.textures[0].is_some_and(|t| clamp_equivalent(&scene.textures[t],mat.wraps[0])) && uvs.iter().all(|uv|uv[0].iter().all(|x|(0.0..=1.0).contains(x))) {
                     mesh.texture=mat.textures[0].unwrap() as i32;
-                    for (vertex,color) in mesh.vertices.iter_mut().zip(&colors) {
-                        vertex.color=rgba(mat.tev.apply(*color,[[1.;4];4],None));
+                    for (i,(vertex,color)) in mesh.vertices.iter_mut().zip(&colors).enumerate() {
+                        let fragment=surface.map(|s|s.colors(vertex.position,normals[i]));
+                        vertex.color=rgba(mat.tev.apply(*color,[[1.;4];4],fragment));
                     }
                 } else if !has_front(&mesh) {
                     // edge-on to the viewer, who only sees the banner from the front: nothing of it would show
                     continue;
                 } else {
                     budget+=8+512*512*4;require(budget<=LIMIT,"material bake exceeds 8 MiB")?;
-                    let texture=bake_surface(&mut mesh,&colors,&uvs,&mat,&scene.textures)?;
+                    let texture=bake_surface(&mut mesh,&colors,&uvs,&mat,surface.map(|s|(s,&normals[..])),&scene.textures)?;
                     mesh.texture=scene.textures.len() as i32;scene.textures.push(texture);
                 }
                 scene.meshes.push(mesh);
@@ -742,7 +760,7 @@ fn has_front(mesh:&Mesh) -> bool {
     let extent=|k:usize| {let (lo,hi)=mesh.vertices.iter().fold((f32::INFINITY,f32::NEG_INFINITY),|(lo,hi),v|(lo.min(v.position[k]),hi.max(v.position[k])));hi-lo};
     extent(0)>0. && extent(1)>0.
 }
-fn bake_surface(mesh:&mut Mesh,colors:&[[f32;4]],uvs:&[[[f32;2];3]],mat:&Material,textures:&[Texture]) -> Result<Texture> {
+fn bake_surface(mesh:&mut Mesh,colors:&[[f32;4]],uvs:&[[[f32;2];3]],mat:&Material,lit:Option<(&light::Surface,&[[f32;3]])>,textures:&[Texture]) -> Result<Texture> {
     let mut lo=[f32::INFINITY;3];let mut hi=[f32::NEG_INFINITY;3];
     for v in &mesh.vertices {for k in 0..3 {lo[k]=lo[k].min(v.position[k]);hi[k]=hi[k].max(v.position[k]);}}
     let size=std::array::from_fn::<_,3,_>(|k|hi[k]-lo[k]);
@@ -762,7 +780,13 @@ fn bake_surface(mesh:&mut Mesh,colors:&[[f32;4]],uvs:&[[[f32;2];3]],mat:&Materia
                 let uv=std::array::from_fn(|k|(0..3).map(|j|uvs[ix[j]][unit][k]*w[j]).sum());
                 samples[unit]=sample(&textures[t],uv,mat.wraps[unit]);
             }}
-            let out=rgba(mat.tev.apply(color,samples,None));
+            let fragment=lit.map(|(surface,normals)| {
+                let position=std::array::from_fn(|k|(0..3).map(|j|mesh.vertices[ix[j]].position[k]*w[j]).sum());
+                let normal: [f32;3]=std::array::from_fn(|k|(0..3).map(|j|normals[ix[j]][k]*w[j]).sum());
+                let length=normal.iter().map(|v|v*v).sum::<f32>().sqrt();
+                surface.colors(position,if length<1e-8 {[0.;3]} else {normal.map(|v|v/length)})
+            });
+            let out=rgba(mat.tev.apply(color,samples,fragment));
             if planar {
                 if covered[pixel] {require(texture.rgba[pixel*4..pixel*4+4].iter().zip(out).all(|(&a,b)|a.abs_diff(b)<=2),"overlapping material bake charts")?;}
             } else {
@@ -959,13 +983,50 @@ mod tests {
         assert!((135..=140).contains(&preview[center]));assert!(preview[center+1]<20);
     }
 
-    #[test]
-    fn banner_camera_parser_and_texture_transform() {
-        let (bytes,pointers)=triangle_cgfx();let mut b=Fixture{bytes,pointers};
+    // at (0,0,10), looking back at the origin
+    fn add_camera(b: &mut Fixture) {
         let c=b.alloc(0xc8);b.magic(c+4,b"CCAM");b.f(c+0x50,10.);b.u(c+0xb4,1);
         let view=b.alloc(32);b.ptr(c+0xbc,view);b.f(view+24,1.);
         let projection=b.alloc(20);b.ptr(c+0xc0,projection);b.f(projection+4,1.);b.f(projection+8,100.);b.f(projection+12,2.);b.f(projection+16,1.);
-        b.dict(68,"camera",c);let (bytes,_)=b.finish();let scene=read_scene(&bytes, &[]).unwrap();
+        b.dict(68,"camera",c);
+    }
+
+    /// The triangle with a camera, a white point light beside it and combiners that read both fragment colors:
+    /// (fragment primary x texture) + fragment secondary.
+    fn lit_cgfx(bump_mode: u32) -> Vec<u8> {
+        let (mut bytes,pointers)=triangle_cgfx();
+        let r=Reader(Blob(&bytes));let m=r.dict(28).unwrap()[0].1;
+        let mat=r.dict(m+0xbc).unwrap()[0].1;let fs=r.ptr(mat+0x288).unwrap();
+        for (at,value) in [(mat+0x18,1),(mat+0xd4,0x00808080),(mat+0xe0,0x00404040),(fs+32,bump_mode),
+            (fs+48,0x00030031),(fs+60,1),(fs+76,0x000f00f2),(fs+88,2)] {
+            bytes[at..at+4].copy_from_slice(&u32::to_le_bytes(value));
+        }
+        let mut b=Fixture{bytes,pointers};
+        add_camera(&mut b);
+        let light=b.alloc(0x134);b.u(light,0x400000a2);b.u(light+0xb4,1);b.u(light+0xb8,1);b.f(light+0x50,10.);
+        b.u(light+0x100,0xffffffff);b.u(light+0x104,0xffffffff);
+        b.dict(76,"light",light);
+        b.finish().0
+    }
+
+    /// The red of the baked surface at the triangle's centroid.
+    fn centroid(bytes: &[u8]) -> u8 {
+        let scene=read_scene(bytes, &[]).unwrap();
+        scene.textures[scene.meshes[0].texture as usize].rgba[(341*512+256)*4]
+    }
+
+    #[test]
+    fn banner_takes_fragment_colors_from_its_own_light() {
+        // emission 128 on white texels, plus the specular color 64
+        assert!((190..=193).contains(&centroid(&lit_cgfx(0))));
+        // a bump map is not reproduced: the fixed light on the white vertex color, and no specular
+        assert_eq!(centroid(&lit_cgfx(1)),236);
+    }
+
+    #[test]
+    fn banner_camera_parser_and_texture_transform() {
+        let (bytes,pointers)=triangle_cgfx();let mut b=Fixture{bytes,pointers};
+        add_camera(&mut b);let (bytes,_)=b.finish();let scene=read_scene(&bytes, &[]).unwrap();
         assert_eq!(scene.camera.as_ref().unwrap().position,[0.,0.,10.]);
         assert!(preview(&scene).is_ok());
         let coord=Coordinator{source:0,mode:0,scale:[2.,3.],rotation:0.,translation:[0.25,0.5],reflect:false};

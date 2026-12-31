@@ -17,6 +17,7 @@ pub mod romfs_build;
 pub mod smdh;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
+pub mod z3ds;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -46,6 +47,12 @@ pub enum FsError {
 
     #[error("unrecognized ROM format")]
     UnknownFormat,
+
+    #[error("this is a compressed dump (.zcci, .zcia or .zcxi), which has to be decompressed first")]
+    Compressed,
+
+    #[error("the compressed dump is damaged: {0}")]
+    BadZ3ds(String),
 
     #[error("cartridge has no executable partition")]
     NoExecutablePartition,
@@ -155,6 +162,15 @@ impl RomImage {
     }
 }
 
+/// image, or what of it says which title it is when it is a compressed dump.
+fn headers_of(image: RomImage) -> Result<RomImage, FsError> {
+    if z3ds::detect(image.data()) {
+        z3ds::Z3ds::open(image)?.headers()
+    } else {
+        Ok(image)
+    }
+}
+
 /// a loaded title, the executable NCCH of a cartridge, with its headers parsed
 /// and its filesystems located.
 pub struct Title {
@@ -183,6 +199,9 @@ pub struct Update {
 impl Update {
     pub fn load(path: impl AsRef<Path>) -> Result<Update, FsError> {
         let image = Arc::new(RomImage::open(path)?);
+        if z3ds::detect(image.data()) {
+            return Err(FsError::Compressed);
+        }
         if !Cia::detect(image.data()) {
             return Err(FsError::BadCia("an update comes as a CIA"));
         }
@@ -215,8 +234,17 @@ impl Dlc {
         Dlc::from_rom(RomImage::open(path)?)
     }
 
+    /// which DLC a file is, a compressed one too (Title::identify). of a compressed file only
+    /// the headers are there, so its contents can't be read.
+    pub fn identify(image: RomImage) -> Result<Dlc, FsError> {
+        Dlc::from_rom(headers_of(image)?)
+    }
+
     pub fn from_rom(image: RomImage) -> Result<Dlc, FsError> {
         let image = Arc::new(image);
+        if z3ds::detect(image.data()) {
+            return Err(FsError::Compressed);
+        }
         if !Cia::detect(image.data()) {
             return Err(FsError::BadCia("DLC comes as a CIA"));
         }
@@ -254,9 +282,18 @@ impl Title {
         Title::from_rom(RomImage::open(path)?)
     }
 
+    /// which title a file is, a compressed one too (z3ds), to look at and not to play: of a
+    /// compressed file only the headers, the icon, .code and the RomFS's tables are there.
+    pub fn identify(image: RomImage) -> Result<Title, FsError> {
+        Title::from_rom(headers_of(image)?)
+    }
+
     pub fn from_rom(image: RomImage) -> Result<Title, FsError> {
         let image = Arc::new(image);
         let data = image.data();
+        if z3ds::detect(data) {
+            return Err(FsError::Compressed);
+        }
 
         let ncch_offset = if Ncsd::detect(data) {
             let ncsd = Ncsd::parse(data)?;
@@ -488,32 +525,45 @@ mod addon_tests {
     #[test]
     fn a_plaintext_partition_flagged_with_a_newer_crypto_method_loads_when_its_hashes_match() {
         use sha2::{Digest, Sha256};
-        let mut plain = ncch(GAME, Some(&[1; 8]), &[("a.bin", b"plain")]);
-        plain[0x18B] = 1; // crypto method 1
-        plain[0x18F] = 0; // NoCrypto clear
-        plain[0x1A4..0x1A8].copy_from_slice(&2u32.to_le_bytes()); // ExeFS: header and .code
-        plain[0x1A8..0x1AC].copy_from_slice(&1u32.to_le_bytes()); // ExeFS superblock
-        plain[0x1B8..0x1BC].copy_from_slice(&1u32.to_le_bytes()); // RomFS superblock
-        let romfs = u32::from_le_bytes(plain[0x1B0..0x1B4].try_into().unwrap()) as usize * 0x200;
-        let mut store = |at: usize, from: usize, len: usize| {
-            let hash = Sha256::digest(&plain[from..from + len]);
-            plain[at..at + 0x20].copy_from_slice(&hash);
+        let identify = |name: &str, image: &[u8]| {
+            let path = write("plaintext", name, &crate::testing::z3ds(image, 0x1000));
+            let title = Title::identify(RomImage::open(&path).unwrap());
+            std::fs::remove_file(path).unwrap();
+            title
         };
-        store(0x7E0, 0x800, 8); // .code, the ExeFS's first file, its hash last in the header
-        store(0x160, 0x200, 0x400);
-        store(0x1C0, 0x600, 0x200);
-        store(0x1E0, romfs, 0x200);
+        // small .code, and .code long enough that a compressed dump's start doesn't hold it or
+        // what comes after it
+        for code_len in [8usize, 0x18_0000] {
+            let mut plain = ncch(GAME, Some(&vec![1; code_len]), &[("a.bin", b"plain")]);
+            plain[0x18B] = 1; // crypto method 1
+            plain[0x18F] = 0; // NoCrypto clear
+            let exefs_units = 1 + code_len.div_ceil(0x200) as u32;
+            plain[0x1A4..0x1A8].copy_from_slice(&exefs_units.to_le_bytes()); // ExeFS: header and .code
+            plain[0x1A8..0x1AC].copy_from_slice(&1u32.to_le_bytes()); // ExeFS superblock
+            plain[0x1B8..0x1BC].copy_from_slice(&1u32.to_le_bytes()); // RomFS superblock
+            let romfs = u32::from_le_bytes(plain[0x1B0..0x1B4].try_into().unwrap()) as usize * 0x200;
+            let mut store = |at: usize, from: usize, len: usize| {
+                let hash = Sha256::digest(&plain[from..from + len]);
+                plain[at..at + 0x20].copy_from_slice(&hash);
+            };
+            store(0x7E0, 0x800, code_len); // .code, the ExeFS's first file, its hash last in the header
+            store(0x160, 0x200, 0x400);
+            store(0x1C0, 0x600, 0x200);
+            store(0x1E0, romfs, 0x200);
 
-        let path = write("plaintext", "flagged.cxi", &plain);
-        assert_eq!(Title::load(&path).unwrap().program_id(), GAME);
-        for (name, at) in [("code", 0x800), ("romfs", romfs + 0x10)] {
-            let mut encrypted = plain.clone();
-            encrypted[at] ^= 0xFF;
-            let path = write("plaintext", &format!("{name}-encrypted.cxi"), &encrypted);
-            assert!(matches!(Title::load(&path), Err(FsError::Encrypted(1))), "{name}");
+            let path = write("plaintext", "flagged.cxi", &plain);
+            assert_eq!(Title::load(&path).unwrap().program_id(), GAME);
+            assert_eq!(identify("flagged.zcxi", &plain).unwrap().program_id(), GAME);
+            for (name, at) in [("code", 0x800), ("romfs", romfs + 0x10)] {
+                let mut encrypted = plain.clone();
+                encrypted[at] ^= 0xFF;
+                let path = write("plaintext", &format!("{name}-encrypted.cxi"), &encrypted);
+                assert!(matches!(Title::load(&path), Err(FsError::Encrypted(1))), "{name}");
+                assert!(matches!(identify(&format!("{name}.zcxi"), &encrypted), Err(FsError::Encrypted(1))), "{name}");
+                std::fs::remove_file(path).unwrap();
+            }
             std::fs::remove_file(path).unwrap();
         }
-        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

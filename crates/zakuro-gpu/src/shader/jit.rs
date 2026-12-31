@@ -143,6 +143,7 @@ pub(super) struct Emitted {
     outputs: u16,
     slot: [usize; LANES],
     completes: [bool; LANES],
+    inverted: [bool; LANES],
     slots: [Triangle; LANES],
     triangles: [Vec<Triangle>; LANES],
 }
@@ -153,6 +154,7 @@ impl Emitted {
             outputs,
             slot: [0; LANES],
             completes: [false; LANES],
+            inverted: [false; LANES],
             slots: [[[[0.0; 4]; OUTPUT_REGISTERS]; 3]; LANES],
             triangles: std::array::from_fn(|_| Vec::new()),
         }
@@ -163,6 +165,7 @@ impl Emitted {
     fn reset(&mut self) {
         self.slot = [0; LANES];
         self.completes = [false; LANES];
+        self.inverted = [false; LANES];
         self.slots = [[[[0.0; 4]; OUTPUT_REGISTERS]; 3]; LANES];
         self.triangles.iter_mut().for_each(Vec::clear);
     }
@@ -201,12 +204,13 @@ extern "C" fn lit(context: *mut Context) {
     scratch[2] = scratch[2].map(|w| w.max(0.0));
 }
 
-extern "C" fn set_emit(context: *mut Context, slot: u32, completes: u32) {
+extern "C" fn set_emit(context: *mut Context, slot: u32, completes: u32, inverted: u32) {
     // SAFETY: as in floor, and emitted is the caller's for as long as the
     // program runs, or none
     let Some(emitted) = (unsafe { (*context).emitted.as_mut() }) else { return };
     emitted.slot = [slot as usize; LANES];
     emitted.completes = [completes != 0; LANES];
+    emitted.inverted = [inverted != 0; LANES];
 }
 
 extern "C" fn emit(context: *mut Context) {
@@ -214,13 +218,14 @@ extern "C" fn emit(context: *mut Context) {
     let (outputs, emitted) = unsafe { (&(*context).outputs, (*context).emitted.as_mut()) };
     let Some(emitted) = emitted else { return };
     let written = emitted.outputs;
-    let lanes = emitted.slots.iter_mut().zip(&mut emitted.triangles).zip(emitted.slot.iter().zip(&emitted.completes));
-    for (lane, ((slots, triangles), (&slot, &completes))) in lanes.enumerate() {
+    let flags = emitted.completes.iter().zip(&emitted.inverted);
+    let lanes = emitted.slots.iter_mut().zip(&mut emitted.triangles).zip(emitted.slot.iter().zip(flags));
+    for (lane, ((slots, triangles), (&slot, (&completes, &inverted)))) in lanes.enumerate() {
         for register in (0..OUTPUT_REGISTERS).filter(|register| written & (1 << register) != 0) {
             slots[slot][register] = std::array::from_fn(|component| outputs[register][component][lane]);
         }
         if completes {
-            triangles.push(*slots);
+            triangles.push(super::completed(slots, inverted));
         }
     }
 }
@@ -835,7 +840,7 @@ pub(super) fn compile(program: &Program, entry: u32, tier: Tier) -> Result<Compi
     let mut on_context = module.make_signature();
     on_context.params.push(AbiParam::new(pointer));
     let mut on_slot = on_context.clone();
-    on_slot.params.extend([AbiParam::new(types::I32), AbiParam::new(types::I32)]);
+    on_slot.params.extend([AbiParam::new(types::I32), AbiParam::new(types::I32), AbiParam::new(types::I32)]);
     let mut declare = |name: &str, signature| module.declare_function(name, Linkage::Import, signature).map_err(|error| error.to_string());
     let ids = [
         declare("zakuro_floor", &on_context)?,
@@ -1148,7 +1153,8 @@ impl<'a, 'b, 'c> Compiler<'a, 'b, 'c> {
             OpCode::SetEmit => {
                 let slot = self.builder.ins().iconst(types::I32, instruction.emit_vertex().min(2) as i64);
                 let completes = self.builder.ins().iconst(types::I32, instruction.emit_primitive() as i64);
-                self.builder.ins().call(self.helpers.set_emit, &[self.context, slot, completes]);
+                let inverted = self.builder.ins().iconst(types::I32, instruction.emit_inverted() as i64);
+                self.builder.ins().call(self.helpers.set_emit, &[self.context, slot, completes, inverted]);
             }
             OpCode::Emit => {
                 self.store_outputs();

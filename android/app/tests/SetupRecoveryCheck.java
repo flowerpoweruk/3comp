@@ -97,6 +97,15 @@ public final class SetupRecoveryCheck {
                 require(!new File(cardGame, "game.3ds.previous").exists(), "the set-aside copy is gone, activated=" + activated);
             }
 
+            // a rebuild of a card game whose files moved to internal storage while it compiled: refused before anything
+            // is linked, as activating it would remove the version that now holds the only game file
+            File folder = new File(root, "moved-off/" + ID + "/game"), file = new File(folder, "game.3ds");
+            try { GameImport.onCard(file, folder, "game.3ds"); throw new AssertionError("linked a game file that isn't there"); }
+            catch (IOException expected) { checks++; }
+            require(!folder.exists(), "no empty card folder is left");
+            write(file, "rom");
+            require(GameImport.onCard(file, folder, "game.3ds").equals(folder) && read(file).equals("rom"), "the card's own game file stays in place");
+
             System.out.println("SetupRecoveryCheck: " + checks + " checks passed");
         } finally {
             GameImport.remove(root);

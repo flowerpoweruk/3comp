@@ -964,22 +964,24 @@ impl Gpu {
             return;
         }
 
-        let mut remaining = size;
-        let chunk = input_width.min(output_width);
-        let mut buffer = vec![0u8; chunk as usize];
-        while remaining >= chunk && chunk > 0 {
+        // each side has its own lines and gaps, and either can end inside a
+        // line of the other. the copy can end inside a line too: Echoes pads its glow
+        // buffer with 0xF00 bytes copied in lines of 0xF000
+        let (mut input_left, mut output_left, mut remaining) = (input_width, output_width, size);
+        let mut buffer = Vec::new();
+        while remaining > 0 {
+            let run = input_left.min(output_left).min(remaining);
+            buffer.resize(run as usize, 0);
             memory.read(src, &mut buffer);
             memory.write(dst, &buffer);
-            src += input_width + input_skip;
-            dst += output_width + output_skip;
-            remaining -= chunk;
-        }
-        // and what is left of a line, all of the copy where the line is longer: Echoes pads
-        // its glow buffer with 0xF00 bytes copied in lines of 0xF000
-        if remaining > 0 {
-            let rest = &mut buffer[..remaining as usize];
-            memory.read(src, rest);
-            memory.write(dst, rest);
+            (src, dst, remaining) = (src + run, dst + run, remaining - run);
+            (input_left, output_left) = (input_left - run, output_left - run);
+            if input_left == 0 {
+                (input_left, src) = (input_width, src + input_skip);
+            }
+            if output_left == 0 {
+                (output_left, dst) = (output_width, dst + output_skip);
+            }
         }
         self.transfers += 1;
     }
@@ -2041,6 +2043,34 @@ mod tests {
         }
     }
 
+    /// lines of 16 bytes into lines of 48: the output goes on along its own
+    /// line, it does not skip on after each line of the input.
+    #[test]
+    fn a_texture_copy_keeps_each_sides_lines() {
+        let before: Vec<u8> = (0..1024).map(|i| if i < 192 { i as u8 } else { 0xEE }).collect();
+        let mut memory = FlatMemory(before.clone());
+        // line and gap in units of 16 bytes: 1 and 1 read, 3 and 1 written
+        Gpu::new().texture_copy(&mut memory, 0, 256, 96, 1 << 16 | 1, 1 << 16 | 3);
+        let mut expected = before;
+        for (run, from) in (0..6).map(|run| (run, run * 32)) {
+            let to = 256 + run * 16 + run / 3 * 16;
+            expected.copy_within(from..from + 16, to);
+        }
+        assert_eq!(memory.0, expected);
+    }
+
+    /// as Mario Kart 7 sends it on Luigi Raceway: 128 KiB, read in lines of
+    /// 4 KiB, written as one line, neither with a gap.
+    #[test]
+    fn a_texture_copy_into_one_long_line_stays_in_it() {
+        let before: Vec<u8> = (0..0x44_0000).map(|i| (i % 251) as u8).collect();
+        let mut memory = FlatMemory(before.clone());
+        Gpu::new().texture_copy(&mut memory, 0, 0x2_0000, 0x2_0000, 0x100, 0x2000);
+        let mut expected = before;
+        expected.copy_within(0..0x2_0000, 0x2_0000);
+        assert!(memory.0 == expected);
+    }
+
     /// the inverse of [shader::isa::decode_float24], for normal values.
     fn float24(value: f32) -> u32 {
         if value == 0.0 {
@@ -2267,6 +2297,67 @@ mod tests {
         for pixel in memory.0[COLOR_BUFFER as usize..][..8 * 8 * 4].chunks(4) {
             assert_eq!(ColorFormat::Rgba8.decode(pixel), [0, 255, 0, 255]);
         }
+    }
+
+    /// a point emitted as a quad, the second triangle reusing two corners
+    /// of the first with setemit's winding flag set, so both face the same
+    /// way. without the flag it is culled and half of every face is missing,
+    /// as in Stretchmo's blocks.
+    #[test]
+    fn a_geometry_shaders_inverted_triangle_survives_culling() {
+        let mut memory = FlatMemory(vec![0; 0x2000]);
+        let mut renderer = SoftwareRenderer::default();
+        let mut gpu = gpu_for_immediate_draws(&mut memory, &mut renderer);
+
+        let mov = |dest: u32, source: u32| (0x13 << 26) | (dest << 21) | (source << 12);
+        let setemit = |slot: u32, primitive: bool, inverted: bool| {
+            (0x2B << 26) | (slot << 24) | ((primitive as u32) << 23) | ((inverted as u32) << 22)
+        };
+        let emit = 0x2A << 26;
+        let program = [
+            setemit(0, false, false),
+            mov(0, 0x20), // o0 = c0, bottom left
+            mov(1, 1),    // o1 = v1, the point's color
+            emit,
+            setemit(1, false, false),
+            mov(0, 0x21), // bottom right
+            emit,
+            setemit(2, true, false),
+            mov(0, 0x22), // top left
+            emit,
+            setemit(0, true, true),
+            mov(0, 0x23), // top right
+            emit,
+            0x22 << 26,
+        ];
+        gpu.geometry_shader.program[..program.len()].copy_from_slice(&program);
+        gpu.geometry_shader.descriptors[0] = 0xF | (0b00_01_10_11 << 5) | (0b00_01_10_11 << 14);
+        gpu.geometry_shader.float_uniforms[0] = [-1.0, -1.0, 0.0, 1.0];
+        gpu.geometry_shader.float_uniforms[1] = [1.0, -1.0, 0.0, 1.0];
+        gpu.geometry_shader.float_uniforms[2] = [-1.0, 1.0, 0.0, 1.0];
+        gpu.geometry_shader.float_uniforms[3] = [1.0, 1.0, 0.0, 1.0];
+
+        let mut write = |register: usize, value: u32| {
+            gpu.write_internal(&mut memory, &mut renderer, register, value, 0xF)
+        };
+        write(REG_GEOSTAGE_CONFIG, 2);
+        write(REG_VS_COM_MODE, 1);
+        write(REG_VS_OUTPUT_TOTAL, 1); // two attributes per vertex
+        write(REG_GS_BLOCK + SHADER_INPUT_CONFIG, 1); // one vertex per invocation
+        write(REG_GS_BLOCK + SHADER_INPUT_MAP_LOW, 0x10);
+        write(REG_PRIMITIVE_CONFIG, 3 << 8);
+        write(REG_FACE_CULLING, 2); // keep counter-clockwise only
+        write(REG_FIXED_ATTRIBUTE_INDEX, 0xF);
+
+        let green = [0.0, 1.0, 0.0, 1.0];
+        send_vertex(&mut gpu, &mut memory, &mut renderer, &[[0.0, 0.0, 0.0, 1.0], green]);
+        gpu.write_internal(&mut memory, &mut renderer, 0x245, 1, 0xF);
+
+        let drawn = memory.0[COLOR_BUFFER as usize..][..8 * 8 * 4]
+            .chunks(4)
+            .filter(|pixel| ColorFormat::Rgba8.decode(pixel) == [0, 255, 0, 255])
+            .count();
+        assert_eq!(drawn, 8 * 8);
     }
 
     /// unless the geometry unit is configured separately, it runs the same

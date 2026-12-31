@@ -19,9 +19,9 @@ import java.util.*;
  * sidebar. Plain Android views in a full-screen dialog over the game, which pauses while it is open.
  *
  * Grouped by what they change: overlays, screens, touch controls, the controller, fast forward, audio, enhancements,
- * graphics, system, the app and the game. Live: the overlays, the screens' layout, the controls and controller bindings,
- * fast forward, mute and volume, and the half-res bottom screen (LIVE), the resolution, and the game's name. The rest are
- * saved at once and applied by "Apply and restart" (the game reads them at start), marked AFTER_RESTART.
+ * graphics, system, the app and the game. Live: the overlays, the screens' layout, stretch, whole-pixel scaling and
+ * filter, the controls and controller bindings, fast forward, mute and volume, and the half-res bottom screen (LIVE),
+ * the resolution, and the game's name. The rest are saved at once and applied by "Apply and restart" (the game reads them at start), marked AFTER_RESTART.
  */
 final class Sidebar {
     static final int PICK_MOD = 0x5100, PICK_DRIVER = 0x5101, PICK_CODE = 0x5102, PICK_ZIP = 0x5103, EXPORT_SAVES = 0x5104, IMPORT_SAVES = 0x5105, PICK_VIDEO = 0x5106, PICK_CHEATS = 0x5107, PICK_LOSSLESS = 0x5108;
@@ -64,7 +64,7 @@ final class Sidebar {
     }
 
     /** The settings that take effect at once. */
-    private static final List<String> LIVE = java.util.Arrays.asList("device_hud", "show_clock", "show_battery", "show_fps", "orientation", "fast_forward_max", "fast_forward_mode", "layout", "popup_size", "popup_place", "pip_size", "pip_place", "touch_controls", "touch_auto_hide", "touch_screen_button", "show_pause_button", "half_res_bottom", "button_mapping", "left_stick", "right_stick", "deadzone", "cursor_speed", "mute", "volume", "skip_cutscenes",
+    private static final List<String> LIVE = java.util.Arrays.asList("device_hud", "show_clock", "show_battery", "show_fps", "orientation", "fast_forward_max", "fast_forward_mode", "layout", "swap_screens", "popup_size", "popup_place", "pip_size", "pip_place", "touch_controls", "touch_auto_hide", "touch_screen_button", "show_pause_button", "half_res_bottom", "filter", "stretch", "external_stretch", "integer_scale", "button_mapping", "left_stick", "right_stick", "deadzone", "cursor_speed", "mute", "volume", "skip_cutscenes",
             "motion_enabled", "gyro_sensitivity", "gyro_invert_x", "gyro_invert_y", "gyro_invert_z", "stick_motion", "stick_motion_sensitivity", "stick_motion_gate", "tilt_button", "reverse_tilt_x", "reverse_tilt_y");
     /** The sizes offered for the One screen popup and Picture in picture, in percent (settings.rs POPUP_SIZES, PICTURE_SIZES). */
     private static final int[] POPUP_SIZES = {50, 60, 75, 90, 100}, PICTURE_SIZES = {25, 30, 35, 45, 60};
@@ -510,14 +510,11 @@ final class Sidebar {
             @Override public void onStopTrackingTouch(SeekBar b) { }
         });
         main.addView(perf, new LinearLayout.LayoutParams(-1, px(40)));
-        // the device HUD (time, battery, network) on the bottom screen: live; the picture moves down for it at the next start
+        // the device HUD (time, battery, network) on the bottom screen: live, and the picture moves down for it
         CheckBox clock = check("Clock", s.flag("show_clock"), on -> live("show_clock", on));
         CheckBox battery = check("Battery level", s.flag("show_battery"), on -> live("show_battery", on));
         main.addView(check("Device HUD", s.flag("device_hud"), on -> {
-            s.values.put("device_hud", on);
-            try { s.save(game); } catch (Exception e) { toast("Could not save: " + e.getMessage()); }
-            game.setDeviceHud(on);
-            refreshApply();
+            live("device_hud", on);
             coveredByHud(clock, "Clock", on);
             coveredByHud(battery, "Battery level", on);
         }));
@@ -532,7 +529,14 @@ final class Sidebar {
         screens = column();
         main.addView(screens);
         fillScreens();
-        if (!GameSettings.hasSecondDisplay(game)) main.addView(choiceRow(GameSettings.setting("orientation").label, "orientation"));
+        // outside fillScreens: these also apply to the top screen when the bottom one is on the second display
+        boolean second = GameSettings.hasSecondDisplay(game);
+        main.addView(check(GameSettings.setting("stretch").label, s.flag("stretch"), on -> live("stretch", on)));
+        // the physical second display, whichever screen it has
+        if (second) main.addView(check(GameSettings.setting("external_stretch").label, s.flag("external_stretch"), on -> live("external_stretch", on)));
+        main.addView(check(GameSettings.setting("integer_scale").label, s.flag("integer_scale"), on -> live("integer_scale", on)));
+        main.addView(choiceRow(GameSettings.setting("filter").label, "filter"));
+        if (!second) main.addView(choiceRow(GameSettings.setting("orientation").label, "orientation"));
         else main.addView(check("Bottom screen on the second display" + AFTER_RESTART, s.flag("dual_display"), on -> { s.values.put("dual_display", on); save(); }));
         main.addView(divider());
         main.addView(label("Touch controls"));
@@ -829,6 +833,7 @@ final class Sidebar {
         screens.removeAllViews();
         screens.addView(label("Screens"));
         if (game.bottomOnSecondDisplay()) {
+            addSwapSwitch();
             TextView note = text("Layouts need both screens on one display.", 12, look.muted);
             note.setPadding(px(20), px(4), px(20), px(4)); // in line with the section's title
             screens.addView(note);
@@ -840,6 +845,15 @@ final class Sidebar {
                 java.util.Arrays.asList(layouts).indexOf(layout), i -> { game.useLayout(layouts[i]); mirror("layout"); refillScreens(); })));
         if (layout.equals("one_screen")) insetRows(false);
         if (layout.equals("picture_in_picture")) insetRows(true);
+        // still offered while on without a second display (an add-on screen taken off), to turn it back off; last, so
+        // that the Layout row stays where refillScreens looks for it
+        if (s.flag("swap_screens")) addSwapSwitch();
+    }
+
+    /** Which display has which screen; on one display, whether the screens trade places in the layout. */
+    private void addSwapSwitch() {
+        screens.addView(check(GameSettings.setting("swap_screens").label, s.flag("swap_screens"),
+                on -> { game.useSwappedScreens(on); mirror("swap_screens"); }));
     }
 
     /** The size and place of the One screen popup, or of Picture in picture. */

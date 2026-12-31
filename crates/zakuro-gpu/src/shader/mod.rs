@@ -502,8 +502,21 @@ pub struct Emitter {
     slots: [[Vec4; OUTPUT_REGISTERS]; 3],
     slot: usize,
     completes_primitive: bool,
+    inverted: bool,
     /// finished triangles, as each vertex's output registers.
     pub triangles: Vec<[[Vec4; OUTPUT_REGISTERS]; 3]>,
+}
+
+/// the triangle an emit completes from the three slots. setemit's winding
+/// flag takes the first two the other way round, so a shader can make a quad
+/// of two triangles sharing slots with both facing the same way.
+fn completed(slots: &batch::Triangle, inverted: bool) -> batch::Triangle {
+    let [first, second, third] = *slots;
+    if inverted {
+        [second, first, third]
+    } else {
+        [first, second, third]
+    }
 }
 
 /// one source of an instruction, with its descriptor applied ahead of time.
@@ -927,13 +940,14 @@ fn execute(unit: &ShaderUnit, program: &Program, state: &mut ShaderState, mut em
                 if let Some(emitter) = emitter.as_deref_mut() {
                     emitter.slot = instruction.emit_vertex().min(2);
                     emitter.completes_primitive = instruction.emit_primitive();
+                    emitter.inverted = instruction.emit_inverted();
                 }
             }
             OpCode::Emit => {
                 if let Some(emitter) = emitter.as_deref_mut() {
                     emitter.slots[emitter.slot] = state.output;
                     if emitter.completes_primitive {
-                        emitter.triangles.push(emitter.slots);
+                        emitter.triangles.push(completed(&emitter.slots, emitter.inverted));
                     }
                 }
             }
@@ -2163,5 +2177,52 @@ mod tests {
         assert_eq!(a[0], [1.0, 2.0, 0.0, 1.0]);
         assert_eq!(b[0], [11.0, 2.0, 0.0, 1.0]);
         assert_eq!(c[0], [1.0, 2.0, 0.0, 1.0]);
+    }
+
+    /// setemit's winding flag takes the first two slots the other way round
+    /// until the next setemit, however the shader is run.
+    #[test]
+    fn a_geometry_shader_inverts_a_triangles_winding() {
+        let setemit = |slot: u32, primitive: bool, inverted: bool| {
+            (0x2B << 26) | (slot << 24) | ((primitive as u32) << 23) | ((inverted as u32) << 22)
+        };
+        let emit = 0x2A << 26;
+        let mov = |source: u32| (0x13 << 26) | (source << 12); // mov o0, vN
+        let program = [
+            setemit(0, false, false),
+            mov(0),
+            emit,
+            setemit(1, false, false),
+            mov(1),
+            emit,
+            setemit(2, true, false),
+            mov(2),
+            emit,
+            setemit(0, true, true),
+            mov(3),
+            emit,
+            setemit(0, true, false),
+            emit,
+            0x22 << 26,
+        ];
+        let inputs: [[Vec4; INPUT_REGISTERS]; 1] = [std::array::from_fn(|register| [register as f32; 4])];
+        // the input register each corner of each triangle came from
+        let corners = |triangles: &[batch::Triangle]| -> Vec<[f32; 3]> {
+            triangles.iter().map(|triangle| triangle.map(|outputs| outputs[0][0])).collect()
+        };
+        let expected = vec![[0.0, 1.0, 2.0], [1.0, 3.0, 2.0], [3.0, 1.0, 2.0]];
+
+        let mut unit = unit_with(&program, &[IDENTITY]);
+        let mut state = ShaderState::new();
+        state.input = inputs[0];
+        let mut emitter = Emitter::default();
+        run_geometry(&unit, &mut state, &mut emitter);
+        assert_eq!(corners(&emitter.triangles), expected, "one at a time");
+        assert_eq!(corners(&run_geometry_many(&unit, &inputs)), expected, "batched");
+
+        unit.prepare();
+        #[cfg(feature = "jit")]
+        assert!(jit::compiled(&unit, unit.decoded.as_ref().expect("prepared")).is_some(), "compiled");
+        assert_eq!(corners(&run_geometry_many(&unit, &inputs)), expected, "prepared");
     }
 }

@@ -46,10 +46,22 @@ pub fn attach_update(title: &mut Title, path: &std::path::Path) -> bool {
 }
 
 /// games whose DLC is under another title's unique ID, (program id, the
-/// low half of the DLC's title id). Fire Emblem Fates Special Edition USA
-/// asks for its DLC as Birthright's (0x1794): a getter at 0x1ACBD8 gives
-/// the DLC module at 0x1CD22C the ID it mounts with.
-const SHARED_DLC: &[(u64, u32)] = &[(0x0004_0000_0017_9800, 0x0017_9400)];
+/// low half of the DLC's title id). Each region of Fire Emblem Fates has one
+/// DLC title, Birthright's, for all three of its versions: Conquest and
+/// Special Edition ask for it by that ID (in the USA releases a getter
+/// returns 0x1794, Special Edition's at 0x1ACBD8 and Conquest's at
+/// 0x1ACBE8). Korea only had Special Edition, with DLC under its own ID.
+const SHARED_DLC: &[(u64, u32)] = &[
+    // USA: read from the games' code and the DLC file
+    (0x0004_0000_0017_9600, 0x0017_9400),
+    (0x0004_0000_0017_9800, 0x0017_9400),
+    // Europe: known title IDs, not checked against a dump
+    (0x0004_0000_0017_9700, 0x0017_9500),
+    (0x0004_0000_0017_A800, 0x0017_9500),
+    // Japan: teton-dev/3comp#34's IDs, not checked against a dump
+    (0x0004_0000_0012_DD00, 0x0012_DC00),
+    (0x0004_0000_0012_DE00, 0x0012_DC00),
+];
 
 /// whether title_id is DLC the game program_id asks for: its own unique ID,
 /// or the one SHARED_DLC names for it.
@@ -775,16 +787,35 @@ mod tests {
         }
     }
 
-    /// Fates Special Edition's DLC is Birthright's title; its own unique ID
-    /// is not, and other games keep their own.
+    /// every Fire Emblem Fates version takes its region's Birthright DLC and
+    /// no other, its own unique ID included; the other games take their own.
     #[test]
-    fn fates_special_takes_birthrights_dlc() {
-        const FATES_SPECIAL: u64 = 0x0004_0000_0017_9800;
-        assert!(is_dlc_of(0x0004_008C_0017_9400, FATES_SPECIAL));
-        assert!(!is_dlc_of(0x0004_008C_0017_9800, FATES_SPECIAL));
-        assert!(is_dlc_of(0x0004_008C_000A_0500, 0x0004_0000_000A_0500));
-        assert!(is_dlc_of(0x0004_008C_001B_4000, 0x0004_0000_001B_4000));
-        assert!(!is_dlc_of(0x0004_008C_0017_9400, 0x0004_0000_001B_4000));
+    fn fates_versions_take_their_regions_birthright_dlc() {
+        // (a game's low half, the low half of the DLC it takes)
+        let takes: [(u64, u64); 12] = [
+            // Birthright, Conquest, Special Edition: USA, Europe, Japan
+            (0x0017_9400, 0x0017_9400),
+            (0x0017_9600, 0x0017_9400),
+            (0x0017_9800, 0x0017_9400),
+            (0x0017_9500, 0x0017_9500),
+            (0x0017_9700, 0x0017_9500),
+            (0x0017_A800, 0x0017_9500),
+            (0x0012_DC00, 0x0012_DC00),
+            (0x0012_DD00, 0x0012_DC00),
+            (0x0012_DE00, 0x0012_DC00),
+            // Korea's Special Edition, Awakening, Echoes
+            (0x0018_8E00, 0x0018_8E00),
+            (0x000A_0500, 0x000A_0500),
+            (0x001B_4000, 0x001B_4000),
+        ];
+        for (game, its) in takes {
+            let program_id = 0x0004_0000_0000_0000 | game;
+            // every other game's and region's DLC, and one under the game's own ID
+            for dlc in takes.iter().map(|&(_, dlc)| dlc).chain([game]) {
+                let title_id = 0x0004_008C_0000_0000 | dlc;
+                assert_eq!(is_dlc_of(title_id, program_id), dlc == its, "DLC {title_id:016X}, game {program_id:016X}");
+            }
+        }
     }
 
     /// an enhancement that writes where a mod changed the game's code is

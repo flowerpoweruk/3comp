@@ -131,8 +131,8 @@ The glow effect in Awakening and Shadows of Valentia adds a haze around bright a
 |  |  |
 | - | - |
 | **Device** | 64-bit ARM, Android 11 or newer, Vulkan 1.3. Tested on the AYN Thor and the Retroid Pocket Duo (two screens) and the Retroid Pocket 6 (one screen). |
-| **Games** | Your own decrypted `.3ds`, `.cci` or `.cia` of each game. The enhancements are for the releases in [the table](#tested-games-and-enhancements). A game's update as a `.cia` file (encrypted or decrypted) and DLC as a decrypted `.cia`, optional. |
-| **Storage** | Per game: its size plus about 1 GB free during setup (more if your device copies the game instead of linking it); its size plus about 0.3 GB after. |
+| **Games** | Your own decrypted `.3ds`, `.cci` or `.cia` of each game, or one compressed by Azahar (`.zcci`, `.zcia`), which 3comp decompresses as it copies it. The enhancements are for the releases in [the table](#tested-games-and-enhancements). A game's update as a `.cia` file (encrypted or decrypted) and DLC as a decrypted `.cia`, optional; either may be a `.zcia`. |
+| **Storage** | Per game: its size (decompressed, for a compressed file) plus about 1 GB free during setup (more if your device copies the game instead of linking it); its size plus about 0.3 GB after. |
 | **Memory** | 6 GB of RAM minimum; 8 GB or more recommended. Setup starts as many compilers as memory allows. |
 
 ## Install

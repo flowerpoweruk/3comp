@@ -239,7 +239,7 @@ pub struct Advanced {
     pub interpolate: bool,
     /// Pictures generated between the game's own by lsfg-vk from the user's Lossless.dll.
     pub frame_generation: bool,
-    /// Pictures shown per game picture: 4 needs 120 Hz, 2 stays at 60 Hz.
+    /// Pictures made per game picture; how many are shown depends on the display (pacing::Presents).
     pub frame_generation_multiplier: i32,
     /// The motion search's share of the picture size, percent.
     pub frame_generation_flow: i32,
@@ -397,13 +397,18 @@ impl Advanced {
             frame_generation: self.frame_generation,
         }
     }
+    /// Whether the second display (`split`: there is one) has the top screen, so that what is done to that screen
+    /// alone, interpolation and frame generation, has nothing to do on the main one.
+    pub fn top_on_second(&self, split: bool) -> bool {
+        self.dual_display && split && self.swap_screens
+    }
     pub fn interpolate_on_main(&self, split: bool) -> bool {
         self.interpolate
             && !self.frame_generation
             && self.hardware_renderer
             && !self.gles_renderer
             && !self.gpu_readback
-            && !(self.dual_display && split && self.swap_screens)
+            && !self.top_on_second(split)
     }
     pub fn parse(json: &str) -> Result<Self, String> {
         if json.len() > 32 * 1024 {
@@ -415,8 +420,17 @@ impl Advanced {
         Ok(settings)
     }
     /// What the menu changes during play beyond what the bridge's commands carry: the sticks, the sound, the
-    /// controller's bindings and the frame stats. The rest of `from` waits for the next start.
-    pub fn take_live(&mut self, from: Self) {
+    /// controller's bindings, the frame stats, the picture filter, whole-pixel scaling, each display's stretch and the
+    /// device HUD (whose bar is Java's, but which moves the second display's picture). The rest of `from` waits for the
+    /// next start. True when the screens have to be configured again.
+    pub fn take_live(&mut self, from: Self) -> bool {
+        let screens = |s: &Self| (s.filter, s.integer_scale, s.stretch, s.external_stretch, s.device_hud);
+        let screens_changed = screens(self) != screens(&from);
+        self.filter = from.filter;
+        self.integer_scale = from.integer_scale;
+        self.stretch = from.stretch;
+        self.external_stretch = from.external_stretch;
+        self.device_hud = from.device_hud;
         self.controller_bindings = from.controller_bindings;
         self.left_stick = from.left_stick;
         self.right_stick = from.right_stick;
@@ -436,6 +450,7 @@ impl Advanced {
         self.volume = from.volume;
         self.mute = from.mute;
         self.show_fps = from.show_fps;
+        screens_changed
     }
     pub fn validate(&mut self) {
         fn bounded(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
@@ -579,7 +594,8 @@ mod tests {
                 "reverse_tilt_x":true,"reverse_tilt_y":true}"#,
         )
         .unwrap();
-        running.take_live(menu);
+        // nothing here draws the screens differently
+        assert!(!running.take_live(menu));
         assert_eq!(running.binding(106), Some(Binding::QuickSave));
         assert_eq!((running.left_stick, running.right_stick), (LeftStick::Dpad, RightStick::Cursor));
         assert_eq!((running.deadzone, running.cursor_speed, running.volume), (0.3, 2.0, 0.5));
@@ -589,6 +605,18 @@ mod tests {
         assert!(running.stick_motion && !running.stick_motion_gate && running.reverse_tilt_x && running.reverse_tilt_y);
         // these are read as the game starts
         assert!(running.audio_queue_managed && !running.new_3ds);
+        let pixels = Advanced { filter: Filter::Pixels, ..running.clone() };
+        assert!(running.take_live(pixels.clone()));
+        assert_eq!(running.filter, Filter::Pixels);
+        assert!(!running.take_live(pixels.clone()));
+        let filled = Advanced { stretch: true, ..pixels };
+        assert!(running.take_live(filled.clone()));
+        let whole = Advanced { integer_scale: true, ..filled };
+        assert!(running.take_live(whole.clone()));
+        let both = Advanced { external_stretch: true, ..whole };
+        assert!(running.take_live(both.clone()));
+        assert!(running.stretch && running.integer_scale && running.external_stretch);
+        assert!(!running.take_live(both));
     }
     #[test]
     fn the_half_res_bottom_screen_is_off_unless_turned_on() {

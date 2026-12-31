@@ -72,11 +72,12 @@ fn inspect(rom: jint, dlc: jint) -> Result<String, String> {
     // both are owned from here on, so both are closed whichever is refused
     let (rom, dlc) = (handed_over(rom, "game"), handed_over(dlc, "dlc"));
     let rom = rom.ok_or("The game file can't be opened.")?;
-    let title = rom.and_then(zakuro_fs::Title::from_rom).map_err(|e| format!("The game file can't be read: {e}. It must be a decrypted .3ds, .cci or .cia."))?;
+    // identify: a compressed dump says which game it is without being decompressed whole
+    let title = rom.and_then(zakuro_fs::Title::identify).map_err(|e| format!("The game file can't be read: {e}. It must be a decrypted .3ds, .cci or .cia, or one Azahar compressed (.zcci, .zcia)."))?;
     Game::of(&title)?;
     let program_id = title.program_id();
     if let Some(dlc) = dlc {
-        let dlc = dlc.and_then(zakuro_fs::Dlc::from_rom).map_err(|e| format!("The DLC file can't be used: {e}. It must be the decrypted DLC .cia."))?;
+        let dlc = dlc.and_then(zakuro_fs::Dlc::identify).map_err(|e| format!("The DLC file can't be used: {e}. It must be the decrypted DLC .cia or .zcia."))?;
         // DLC is under the game's unique ID (the low half), or the one the game asks for (Fates)
         if !zakuro_core::loader::is_dlc_of(dlc.title_id, program_id) {
             return Err(format!("The DLC file is DLC for another game ({:016X}).", dlc.title_id));

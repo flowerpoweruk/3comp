@@ -33,6 +33,9 @@ public final class SetupIdentityCheck {
         EmblemGames.checkSetup(unknown, null);
         require(!unknown.known() && unknown.name.equals("Ocarina of Time 3D") && unknown.region().equals("EUR"), "a game 3comp doesn't know");
         require(EmblemGames.identified("0004000000033600", "", "").name.equals("0004000000033600"), "a file with no name shows its title ID");
+        EmblemGames.Entry japan = EmblemGames.identified("000400000012DE00", "CTR-P-BFZJ", "");
+        require(!japan.known() && japan.region().equals("JPN") && japan.hdMovies && !unknown.hdMovies,
+                "Japan's Fates Special Edition, not in the list, has HD movies; other games not in it don't");
         require(EmblemGames.FATES.known() && EmblemGames.KIRBY_ROBOBOT.region().equals("USA"), "a known game with a cart for all regions");
         String otherUnknown = refusal("0004000000033600", EmblemGames.FATES.id);
         require(otherUnknown.contains("0004000000033600") && otherUnknown.contains(EmblemGames.FATES.name), "it can't replace another: " + otherUnknown);

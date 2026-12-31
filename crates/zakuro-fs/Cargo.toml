@@ -14,4 +14,6 @@ log.workspace = true
 thiserror.workspace = true
 memmap2.workspace = true
 crc32fast = "1"
+# Azahar's compressed dumps (z3ds.rs); pure Rust, so no C build for Android
+ruzstd = "0.9.1"
 sha2 = "0.10"

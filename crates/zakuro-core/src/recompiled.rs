@@ -8,6 +8,7 @@ use std::cell::Cell;
 use std::ffi::c_void;
 use std::path::Path;
 
+use recomp_abi::fpcr::{self, Flushing};
 use recomp_abi::{Code, Context, Host, EXIT_BUDGET, EXIT_SVC, EXIT_UNWIND, NOTHING_HELD, TRAIL};
 use zakuro_cpu::{Bus, Cpu, Exit};
 
@@ -276,6 +277,7 @@ unsafe extern "C" fn interpret(ctx: *mut Context, address: u32, _opcode: u32) {
         system.cpu.regs[15] = address;
         let exit = system.cpu.step(&mut system.memory);
         store(&system.cpu, ctx);
+        fpcr::follow(system.cpu.vfp.fpscr);
         let step = if ctx.thumb != 0 { 2 } else { 4 };
         if exit.is_some() || ctx.r[15] != address.wrapping_add(step) {
             machine.pending = exit;
@@ -299,6 +301,7 @@ pub(crate) fn svcs_in_place() -> bool {
 /// step would only run it on, see System::svc_in_place. one that can't run
 /// in place stops the code for the step to run it.
 unsafe extern "C" fn svc(ctx: *mut Context, number: u32) {
+    let _flushing = Flushing::host();
     unsafe {
         let machine = machine(ctx);
         let ctx = &mut *ctx;
@@ -680,6 +683,7 @@ impl Library {
         // SAFETY: as above, the code's faults are its accesses to memory,
         // which only code reaching memory through views makes
         let running = (reach == recomp_abi::Memory::Views).then(|| unsafe { crate::memory::running(&raw mut (*system).memory, std::ptr::null_mut()) });
+        let flushing = Flushing::guest(unsafe { *fpscr });
 
         let stop = loop {
             if ctx.budget <= 0 {
@@ -711,12 +715,13 @@ impl Library {
                 _ => {}
             }
         };
+        drop(flushing);
         drop(running);
 
         // SAFETY: the code is done with the system
         let cpu = unsafe { &mut (*system).cpu };
         load(&ctx, cpu);
-        let ran = machine.budget.saturating_sub(ctx.budget.max(0)).max(0) as u64;
+        let ran = machine.budget.saturating_sub(ctx.budget).max(0) as u64;
         // the interpreter counted the instructions it ran for the code, which
         // the budget already has
         cpu.cycles = machine.cycles + ran;
@@ -857,6 +862,7 @@ unsafe extern "C" fn side_interpret(ctx: *mut Context, address: u32, _opcode: u3
         let exit = cpu.step(&mut SideBus(&mut system.memory));
         store(&cpu, ctx);
         (run.vfp, run.fpscr) = (cpu.vfp.regs, cpu.vfp.fpscr);
+        fpcr::follow(run.fpscr);
         let step = if ctx.thumb != 0 { 2 } else { 4 };
         if exit.is_some() || ctx.r[15] != address.wrapping_add(step) {
             run.failed = true;
@@ -874,6 +880,7 @@ unsafe extern "C" fn side_lookup(ctx: *mut Context, address: u32) -> Option<Code
 /// in a count of their own. the one the next turn starts at ends it, and
 /// any other svc, or one where the turn would wait, fails it.
 unsafe extern "C" fn side_svc(ctx: *mut Context, number: u32) {
+    let _flushing = Flushing::host();
     unsafe {
         let run = run(ctx);
         let ctx = &mut *ctx;
@@ -1000,8 +1007,17 @@ impl Library {
         unsafe { (*memory).take_back_stand_ins() };
         let faulted = unsafe { (*memory).faulted() };
         let reach = self.code.memory();
-        let (read_view, _) = unsafe { (*memory).reach(reach) };
-        let write_view = sandbox.reach(reach);
+        let (read_view, write_view) = match reach {
+            recomp_abi::Memory::Views => {
+                // unified single view: both reads and writes go through the sandbox view
+                let view = sandbox.reach(reach);
+                (view, view)
+            }
+            recomp_abi::Memory::PageTables => {
+                let (read_view, _) = unsafe { (*memory).reach(reach) };
+                (read_view, sandbox.reach(reach))
+            }
+        };
         sandbox.failed = false;
         let mut svcs = Vec::with_capacity(period);
         svcs.push((core.r[15] | core.thumb() as u32, 0, 0x28));
@@ -1064,6 +1080,7 @@ impl Library {
         ctx.user = &raw mut run as *mut c_void;
         // SAFETY: as above, the sandbox outlives the run too
         let running = (reach == recomp_abi::Memory::Views).then(|| unsafe { crate::memory::running(memory, sandbox) });
+        let flushing = Flushing::guest(run.fpscr);
         while run.end.is_none() && !run.failed {
             let code = match self.lookup(ctx.r[15] | ctx.thumb as u32) {
                 Some(code) if ctx.budget > 0 => code,
@@ -1079,6 +1096,7 @@ impl Library {
                 break;
             }
         }
+        drop(flushing);
         drop(running);
         *mutex = run.mutex;
         // SAFETY: as above

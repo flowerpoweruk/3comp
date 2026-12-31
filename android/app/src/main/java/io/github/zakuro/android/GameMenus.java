@@ -194,10 +194,15 @@ final class GameMenus {
         }
         if (textures) out.setting("HD textures", onOff(s.textures), () -> setting(id, t -> t.textures = !t.textures));
 
-        if (!GameSettings.hasSecondDisplay(c)) {
-            out.heading("Screens", "picker/icon_options.png");
-            choice(out, id, s, GameSettings.setting("orientation").label, "orientation");
-        }
+        out.heading("Screens", "picker/icon_options.png");
+        boolean second = GameSettings.hasSecondDisplay(c);
+        // which display has which screen; still offered while on without a second one, to turn it back off there
+        if (second || s.flag("swap_screens")) flag(out, id, s, "swap_screens");
+        if (!second) choice(out, id, s, GameSettings.setting("orientation").label, "orientation");
+        flag(out, id, s, "stretch");
+        if (second) flag(out, id, s, "external_stretch");
+        flag(out, id, s, "integer_scale");
+        choice(out, id, s, GameSettings.setting("filter").label, "filter");
         fillOverlays(out, id, s);
         fillControls(out, id, s);
         fillMotion(out, id, s);

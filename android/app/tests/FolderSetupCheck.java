@@ -19,6 +19,7 @@ public final class FolderSetupCheck {
 
     static void scan() {
         require(LibraryScan.candidate("Mario Kart 7.3ds") && LibraryScan.candidate("game.CCI") && LibraryScan.candidate("a.cia") && LibraryScan.candidate("b.cxi"), "game files are read");
+        require(LibraryScan.candidate("a.zcci") && LibraryScan.candidate("game.ZCIA") && LibraryScan.candidate("b.zcxi"), "compressed dumps are read");
         require(!LibraryScan.candidate("readme.txt") && !LibraryScan.candidate("pack.zip") && !LibraryScan.candidate("3ds"), "other files are not");
         String refused = "This file is not a game (0004000E0011C500, CTR-P-ECLA): 3comp sets up 3DS games, not updates, DLC, demos or system titles.";
         String update = LibraryScan.otherTitle(refused, "update.cia");
@@ -31,8 +32,9 @@ public final class FolderSetupCheck {
         require(LibraryScan.otherTitle("The game file can't be read.", "something.cia") == null, "an unreadable file with no title is left out");
         require(LibraryScan.otherTitle(null, "00040000000A0500.cia") == null, "a game's own title in a name says nothing");
         String dlc = "0004008C000A0500";
-        require(LibraryScan.isDlc(dlc) && LibraryScan.dlcMayBe(dlc, EmblemGames.AWAKENING.id) && !LibraryScan.dlcMayBe(dlc, EmblemGames.FATES.id), "DLC is tried first with the game of its unique ID");
+        require(LibraryScan.isDlc(dlc) && !LibraryScan.isUpdate(dlc), "DLC is known by its title's high half");
         require(LibraryScan.better("a.3ds", 10, "a.cia", 99) && !LibraryScan.better("a.cia", 99, "a.3ds", 10), "a cartridge dump is kept before a .cia");
+        require(LibraryScan.better("a.zcci", 10, "a.zcia", 99) && !LibraryScan.better("a.zcia", 99, "a.3ds", 10), "compressed ones go by the same rule");
         require(LibraryScan.better("a.3ds", 20, "b.3ds", 10) && !LibraryScan.better("a.3ds", 10, "b.3ds", 10), "then the larger; the first found stays on a tie");
     }
 

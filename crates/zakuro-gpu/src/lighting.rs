@@ -7,18 +7,18 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const REG_ENABLE: usize = 0x08F;
-pub(crate) const REG_LIGHTS: usize = 0x140;
-pub(crate) const REG_GLOBAL_AMBIENT: usize = 0x1C0;
+pub const REG_LIGHTS: usize = 0x140;
+pub const REG_GLOBAL_AMBIENT: usize = 0x1C0;
 pub(crate) const REG_LIGHT_COUNT: usize = 0x1C2;
-pub(crate) const REG_CONFIG0: usize = 0x1C3;
-pub(crate) const REG_CONFIG1: usize = 0x1C4;
+pub const REG_CONFIG0: usize = 0x1C3;
+pub const REG_CONFIG1: usize = 0x1C4;
 pub const REG_TABLE_INDEX: usize = 0x1C5;
 pub(crate) const REG_DISABLE: usize = 0x1C6;
 pub const REG_TABLE_DATA: usize = 0x1C8;
 pub const REG_TABLE_DATA_END: usize = 0x1CF;
-pub(crate) const REG_TABLE_ABSOLUTE: usize = 0x1D0;
-pub(crate) const REG_TABLE_INPUT: usize = 0x1D1;
-pub(crate) const REG_TABLE_SCALE: usize = 0x1D2;
+pub const REG_TABLE_ABSOLUTE: usize = 0x1D0;
+pub const REG_TABLE_INPUT: usize = 0x1D1;
+pub const REG_TABLE_SCALE: usize = 0x1D2;
 pub(crate) const REG_LIGHT_SLOTS: usize = 0x1D9;
 
 /// the tables, the specular distributions, fresnel, the reflections and a

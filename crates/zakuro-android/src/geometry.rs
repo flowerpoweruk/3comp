@@ -4,16 +4,20 @@ use zakuro_gpu::{Anchor, Inset, Panel, ScreenFilter, ScreenLayout, Shown, Stereo
 pub fn display(settings: &Advanced, external: bool, connected: bool) -> Advanced {
     let mut result = settings.clone();
     if settings.dual_display && connected {
-        result.layout = if external {
+        // each display has one screen, placed for that screen's own shape: swapping changes which one, rather than
+        // trading the pictures inside the other screen's place
+        let bottom = external != settings.swap_screens;
+        result.layout = if bottom {
             Layout::BottomOnly
         } else {
             Layout::TopOnly
         };
+        result.swap_screens = false;
         if external {
             result.stretch = settings.external_stretch;
             result.dock_bottom = settings.device_hud;
         }
-        if external != settings.swap_screens {
+        if bottom {
             result.stereo = StereoMode::Off;
         }
     }
@@ -219,6 +223,40 @@ mod tests {
         assert!(centred.y > 0.0 && centred.y + centred.height < 1080.0);
     }
     #[test]
+    fn switching_the_device_hud_during_play_moves_the_picture_and_its_touch() {
+        let mut running = Advanced { dual_display: true, ..Advanced::default() };
+        // the AYN Thor's lower display: 4:3 at its width is 1240x930, 150 rows short of its height
+        let bottom = |running: &Advanced| {
+            let external = display(running, true, true);
+            let (v, _) = places(&external, 1240, 1080, true)[0];
+            let middle = touch(&external, 1240, 1080, v.x + v.width * (160.5 / 320.0), v.y + v.height * (120.5 / 240.0), &[]);
+            (v.y, v.height, middle)
+        };
+        for (hud, changed, top) in [(false, false, 75.0), (true, true, 150.0), (true, false, 150.0), (false, true, 75.0)] {
+            // take_live says when the screens have to be placed again
+            assert_eq!(running.take_live(Advanced { device_hud: hud, ..Advanced::default() }), changed);
+            assert_eq!(bottom(&running), (top, 930.0, Some((160, 120))));
+        }
+    }
+    #[test]
+    fn swapped_displays_put_the_bottom_screen_and_its_touch_on_the_main_one() {
+        let settings = Advanced { dual_display: true, device_hud: true, swap_screens: true, ..Advanced::default() };
+        // a handheld with an add-on screen above it: both displays 1920x1080
+        let on = |external| display(&settings, external, true);
+        let main = places(&on(false), 1920, 1080, true);
+        let [(v, Shown::Bottom)] = main[..] else { panic!("the main display shows {main:?}") };
+        // 4:3 in the middle of the display, not docked: the HUD's room is made on the second display only
+        assert_eq!((v.x, v.y, v.width, v.height), (240.0, 0.0, 1440.0, 1080.0));
+        assert_eq!(touch(&on(false), 1920, 1080, 960.0, 540.0, &[]), Some((160, 120)));
+        let second = places(&on(true), 1920, 1080, true);
+        let [(v, Shown::Top)] = second[..] else { panic!("the second display shows {second:?}") };
+        assert_eq!((v.width, v.height), (1800.0, 1080.0));
+        assert_eq!(touch(&on(true), 1920, 1080, 960.0, 540.0, &[]), None);
+        // the top screen is not docked on a second display of the bottom screen's shape either
+        let (v, _) = places(&on(true), 1240, 1080, true)[0];
+        assert_eq!((v.width, v.height, v.y), (1240.0, 744.0, 168.0));
+    }
+    #[test]
     fn physical_displays_have_independent_stretch() {
         let settings = Advanced {
             dual_display: true,
@@ -249,6 +287,58 @@ mod tests {
                 .width
                 < 1280.0
         );
+        // swapped, the second display has the top screen, and it is still that display the setting fills
+        for fill in [false, true] {
+            let settings = Advanced { swap_screens: true, external_stretch: fill, stretch: !fill, ..settings.clone() };
+            let (v, shown) = places(&display(&settings, true, true), 1280, 720, false)[0];
+            assert_eq!(shown, Shown::Top);
+            assert_eq!(v.width == 1280.0, fill);
+            assert_eq!(places(&display(&settings, false, true), 1280, 720, false)[0].0.width == 1280.0, !fill);
+        }
+    }
+    #[test]
+    fn whole_pixel_scaling_shrinks_the_picture_and_its_touch_until_it_is_filled() {
+        // the bottom screen at 3.875 times its size on a 1240x1080 display: whole pixels make that 3 times
+        let settings = Advanced { dual_display: true, device_hud: true, integer_scale: true, ..Advanced::default() };
+        for (external, swap, top) in [(false, true, 180.0), (true, false, 360.0)] {
+            let settings = Advanced { swap_screens: swap, ..settings.clone() };
+            let split = display(&settings, external, true);
+            let (v, shown) = places(&split, 1240, 1080, false)[0];
+            assert_eq!(shown, Shown::Bottom);
+            // the device HUD docks the second display's picture to the bottom, on whole pixels too
+            assert_eq!((v.x, v.y, v.width, v.height), (140.0, top, 960.0, 720.0));
+            assert_eq!(touch(&split, 1240, 1080, 141.5, top + 1.5, &[]), Some((0, 0)));
+            assert_eq!(touch(&split, 1240, 1080, 1098.5, top + 718.5, &[]), Some((319, 239)));
+            // inside the picture as it would be without whole pixels, beside it now
+            assert_eq!(touch(&split, 1240, 1080, 70.0, 540.0, &[]), None);
+            // a filled display is filled: whole pixels change nothing there
+            let filled = Advanced { stretch: true, external_stretch: true, ..settings };
+            let unscaled = Advanced { integer_scale: false, ..filled.clone() };
+            assert_eq!(
+                places(&display(&filled, external, true), 1240, 1080, false),
+                places(&display(&unscaled, external, true), 1240, 1080, false)
+            );
+        }
+    }
+    #[test]
+    fn one_screen_fills_a_nearly_square_display_only_when_stretched() {
+        // a Galaxy Z Fold 7's inner display
+        let (width, height) = (2184, 1968);
+        let mut settings = Advanced { layout: Layout::OneScreen, swap_screens: true, ..Advanced::default() };
+        // as before: 5:3 with bars above and below
+        let top = places(&settings, width, height, false)[0].0;
+        assert_eq!((top.x, top.width), (0.0, 2184.0));
+        assert!((top.height - 2184.0 * 240.0 / 400.0).abs() < 0.01 && top.y > 300.0);
+        settings.stretch = true;
+        let stretched = places(&settings, width, height, false);
+        let top = stretched[0].0;
+        assert_eq!((top.x, top.y, top.width, top.height), (0.0, 0.0, 2184.0, 1968.0));
+        // the popup is stretched with it, and touch follows it to its corners
+        let bottom = stretched[1].0;
+        for (u, v, pixel) in [(0.5, 0.5, (0, 0)), (160.5, 120.5, (160, 120)), (319.5, 239.5, (319, 239))] {
+            let at = (bottom.x + bottom.width * (u / 320.0), bottom.y + bottom.height * (v / 240.0));
+            assert_eq!(touch(&settings, width, height, at.0, at.1, &[]), Some(pixel));
+        }
     }
     #[test]
     fn every_layout_uses_the_drawn_bottom_viewport_for_touch() {
@@ -259,33 +349,26 @@ mod tests {
             Layout::BottomOnly,
             Layout::LargeTop,
             Layout::OneScreen,
+            Layout::PictureInPicture,
         ] {
-            for swap in [false, true] {
-                for stretch in [false, true] {
-                    let settings = Advanced {
-                        layout,
-                        swap_screens: swap,
-                        stretch,
-                        ..Advanced::default()
-                    };
-                    let bottom = places(&settings, 1280, 720, false)
-                        .into_iter()
-                        .find(|(_, shown)| *shown == Shown::Bottom);
-                    if let Some((v, _)) = bottom {
-                        assert_eq!(
-                            touch(
-                                &settings,
-                                1280,
-                                720,
-                                v.x + v.width * (160.5 / 320.0),
-                                v.y + v.height * (120.5 / 240.0),
-                                &[]
-                            ),
-                            Some((160, 120))
-                        );
-                    } else {
-                        assert_eq!(touch(&settings, 1280, 720, 640.0, 360.0, &[]), None);
+            for (swap, stretch, integer_scale) in (0..8).map(|n| (n & 1 != 0, n & 2 != 0, n & 4 != 0)) {
+                let settings = Advanced {
+                    layout,
+                    swap_screens: swap,
+                    stretch,
+                    integer_scale,
+                    ..Advanced::default()
+                };
+                let bottom = places(&settings, 1280, 720, false)
+                    .into_iter()
+                    .find(|(_, shown)| *shown == Shown::Bottom);
+                if let Some((v, _)) = bottom {
+                    for (x, y, pixel) in [(0.5, 0.5, (0, 0)), (160.5, 120.5, (160, 120)), (319.5, 239.5, (319, 239))] {
+                        let at = (v.x + v.width * (x / 320.0), v.y + v.height * (y / 240.0));
+                        assert_eq!(touch(&settings, 1280, 720, at.0, at.1, &[]), Some(pixel), "{settings:?}");
                     }
+                } else {
+                    assert_eq!(touch(&settings, 1280, 720, 640.0, 360.0, &[]), None);
                 }
             }
         }
@@ -382,12 +465,15 @@ mod tests {
             ..open.clone()
         };
         assert_eq!(layout(&followed), ScreenLayout::SideBySide);
-        // a second display takes the bottom screen: the main one is top only there
+        // with a second display each has one screen, whatever the scene shows: swapped (`open` is), the main one has
+        // the bottom screen
         let dual = Advanced {
             dual_display: true,
             ..followed.clone()
         };
-        assert_eq!(layout(&display(&dual, false, true)), ScreenLayout::TopOnly);
+        assert_eq!(layout(&display(&dual, false, true)), ScreenLayout::BottomOnly);
+        let unswapped = Advanced { swap_screens: false, ..dual.clone() };
+        assert_eq!(layout(&display(&unswapped, false, true)), ScreenLayout::TopOnly);
         // a panel over the top screen's middle, cut from the bottom screen's top left quarter
         let panels = [Panel {
             source: [0.0, 0.0, 160.0, 120.0],

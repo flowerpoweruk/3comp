@@ -6340,6 +6340,87 @@ mod tests {
         }
     }
 
+    /// a strided texture copy into the first rows of a taller buffer the GPU holds goes into
+    /// that buffer, which a texture of its size then samples, both into a dense output and into
+    /// one laid out as the input. Fire Emblem Awakening copies its map behind the battle
+    /// preparations menu so, over the buffer the chapter's cutscene left.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn a_strided_texture_copy_into_a_taller_buffer_stays_in_it() {
+        const OUTPUT: u32 = 0x10_0000;
+        const TARGET: u32 = 0x20_0000;
+        let tile = |color: [u8; 4]| {
+            let mut pixel = [0u8; 4];
+            ColorFormat::Rgba8.encode(color, &mut pixel);
+            pixel.repeat(64)
+        };
+        let (red, green) = (tile([255, 0, 0, 255]), tile([0, 255, 0, 255]));
+        // the copy takes one tile of the two across, so the output is one tile wide, or two
+        // with the second left as it was
+        for (output_skip, tiles_across) in [(0u32, 1u32), (256, 2)] {
+            let width = 8 * tiles_across;
+            // thirty two rows, four rows of tiles
+            let tall = |color_buffer: u32| {
+                let mut registers = target_registers();
+                registers[REG_VIEWPORT_WIDTH] = float24(width as f32 / 2.0);
+                registers[REG_VIEWPORT_HEIGHT] = float24(16.0);
+                registers[REG_FRAMEBUFFER_DIMENSIONS] = width | (31 << 12) | 1 << 24;
+                registers[REG_COLOR_BUFFER_ADDRESS] = color_buffer >> 3;
+                registers
+            };
+            let mut sampling = tall(TARGET);
+            sampling[REG_TEXTURE_CONFIG] = 1;
+            sampling[REG_TEXTURE0_DIMENSIONS] = 32 | (width << 16);
+            sampling[REG_TEXTURE0_ADDRESS] = OUTPUT >> 3;
+            sampling[0x0C0] = 0x3 | (0x3 << 16);
+            for stage in [0x0C8, 0x0D0, 0x0D8, 0x0F0, 0x0F8] {
+                sampling[stage] = 0xF | (0xF << 16);
+            }
+            let quad: Vec<Vertex> = cover(-0.5, [1.0; 4])
+                .into_iter()
+                .zip([[0.0, 0.0], [2.0, 0.0], [0.0, 2.0]])
+                .map(|(mut v, uv)| {
+                    v.texcoords[0] = uv;
+                    v
+                })
+                .collect();
+            // the copy's red over the first two rows of tiles, the buffer's own green elsewhere
+            let expected: Vec<u8> = (0..4 * tiles_across)
+                .flat_map(|i| if i % tiles_across == 0 && i / tiles_across < 2 { red.clone() } else { green.clone() })
+                .collect();
+            let mut from_memory = ConsoleMemory::default();
+            from_memory.write(OUTPUT, &expected);
+            rasterize_shaded(&sampling, &mut from_memory, &mut Resources::default(), &quad);
+            let mut sampled_from_memory = vec![0u8; expected.len()];
+            from_memory.read(TARGET, &mut sampled_from_memory);
+
+            for scale in [1, 2, 4] {
+                let Ok(mut hardware) = hardware::Hardware::new() else { return };
+                assert_eq!(hardware.set_scale(scale), scale);
+                let case = format!("scale {scale}, output skip {output_skip}");
+                let mut memory = ConsoleMemory::default();
+                let mut resources = Resources { hardware: Some(hardware.into()), ..Default::default() };
+                rasterize_shaded(&tall(OUTPUT), &mut memory, &mut resources, &cover(-0.5, GREEN));
+                // sixteen by sixteen, drawn red, to copy one tile of each of its rows of tiles from
+                let mut source = target_registers();
+                source[REG_VIEWPORT_WIDTH] = float24(8.0);
+                source[REG_VIEWPORT_HEIGHT] = float24(8.0);
+                source[REG_FRAMEBUFFER_DIMENSIONS] = 16 | (15 << 12) | 1 << 24;
+                rasterize_shaded(&source, &mut memory, &mut resources, &cover(-0.5, RED));
+                let hardware = resources.hardware.as_mut().unwrap();
+                assert!(hardware.strided_texture_copy(&mut memory, COLOR, OUTPUT, 512, (256, 256, output_skip)).unwrap(), "{case}: the CPU did it");
+                rasterize_shaded(&sampling, &mut memory, &mut resources, &quad);
+                resources.hardware.as_mut().unwrap().flush(&mut memory).unwrap();
+                let mut sampled = vec![0u8; expected.len()];
+                memory.read(TARGET, &mut sampled);
+                assert_eq!(sampled, sampled_from_memory, "{case}: the texture samples as memory would");
+                let mut buffer = vec![0u8; expected.len()];
+                memory.read(OUTPUT, &mut buffer);
+                assert_eq!(buffer, expected, "{case}: memory gets the copy and keeps the rest");
+            }
+        }
+    }
+
     /// tiles of a buffer the GPU keeps whole (Hardware::set_held) copied, cleared and halved
     /// in place on the GPU leave memory as the CPU would: the copies and the fill at any
     /// scale, the halving at the console's, as at others the GPU averages scaled pixels.

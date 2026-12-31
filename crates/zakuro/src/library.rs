@@ -159,14 +159,19 @@ fn scan(folder: &Path, data_dir: Option<&Path>) -> (Vec<Game>, Vec<Addon>) {
             None => games.push(read_or_list_unreadable(&path, data_dir)),
         }
     }
-    // each update and DLC goes with the game of its id, the newest update
+    // each update and DLC goes with the game of its id, the newest update;
+    // DLC with every game that takes it
     for addon in addons {
         let kind = zakuro_fs::TitleKind::of(addon.title_id);
         let update = kind == zakuro_fs::TitleKind::Update;
         if kind == zakuro_fs::TitleKind::DlpChild {
             children.push(addon.clone());
         }
-        let game = games.iter_mut().find(|game| game.problem.is_none() && game.program_id & 0xFFFF_FFFF == addon.title_id & 0xFFFF_FFFF);
+        let mut owners = games.iter_mut().filter(|game| game.problem.is_none() && goes_with(addon.title_id, game.program_id));
+        let game = owners.next();
+        if kind == zakuro_fs::TitleKind::Dlc {
+            owners.for_each(|other| other.dlc.push(addon.clone()));
+        }
         match (game, update) {
             (Some(game), false) if kind == zakuro_fs::TitleKind::DlpChild => game.dlp_child = Some(addon),
             (None, false) if kind == zakuro_fs::TitleKind::DlpChild => games.push(unplayable(
@@ -201,7 +206,7 @@ pub fn addons_beside(path: &Path) -> Option<(Option<Addon>, Vec<Addon>, Option<A
     let (mut update, mut dlc, mut dlp_child) = (None::<Addon>, Vec::new(), None);
     for entry in std::fs::read_dir(folder_of(path)).ok()?.flatten() {
         let Some(Ok(found)) = addon(&entry.path()) else { continue };
-        if found.title_id & 0xFFFF_FFFF != program_id & 0xFFFF_FFFF {
+        if !goes_with(found.title_id, program_id) {
             continue;
         }
         match zakuro_fs::TitleKind::of(found.title_id) {
@@ -217,6 +222,16 @@ pub fn addons_beside(path: &Path) -> Option<(Option<Addon>, Vec<Addon>, Option<A
     }
     dlc.sort_by(|a, b| a.path.cmp(&b.path));
     Some((update, dlc, dlp_child))
+}
+
+/// whether the update, DLC or Download Play child title_id is for the game
+/// program_id: its unique ID, but DLC by the loader's rule, which some games
+/// share.
+fn goes_with(title_id: u64, program_id: u64) -> bool {
+    match zakuro_fs::TitleKind::of(title_id) {
+        zakuro_fs::TitleKind::Dlc => zakuro_core::loader::is_dlc_of(title_id, program_id),
+        _ => title_id as u32 == program_id as u32,
+    }
 }
 
 /// the folder a file is in, the one Zakuro runs in for a bare file name,
@@ -381,6 +396,31 @@ mod tests {
         // none of its game's
         assert!(zakuro_fs::Title::load(folder.join("child.cia")).is_ok());
         assert!(addons_beside(&folder.join("child.cia")).is_none());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// DLC that versions of a game share goes with each of them in the folder,
+    /// found by a scan or beside the one started.
+    #[test]
+    fn shared_dlc_goes_with_every_version_that_takes_it() {
+        use zakuro_fs::testing::{cia, ncch};
+        let folder = std::env::temp_dir().join(format!("zakuro-library-shared-dlc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        // Fire Emblem Fates, USA: Conquest, Special Edition, and Birthright's DLC
+        let (conquest, special) = (0x0004_0000_0017_9600u64, 0x0004_0000_0017_9800u64);
+        std::fs::write(folder.join("conquest.cxi"), ncch(conquest, Some(&[1; 8]), &[])).unwrap();
+        std::fs::write(folder.join("special.cxi"), ncch(special, Some(&[2; 8]), &[])).unwrap();
+        let dlc = 0x0004_008C_0017_9400u64;
+        std::fs::write(folder.join("dlc.cia"), cia(dlc, 1, &[(0, Some(&ncch(dlc, None, &[])))])).unwrap();
+
+        let (games, _) = scan(&folder, None);
+        assert_eq!(games.len(), 2);
+        for game in &games {
+            assert_eq!(game.dlc.iter().map(|addon| addon.title_id).collect::<Vec<_>>(), [dlc], "{:016X}", game.program_id);
+        }
+        let (_, beside, _) = addons_beside(&folder.join("conquest.cxi")).unwrap();
+        assert_eq!(beside.iter().map(|addon| addon.title_id).collect::<Vec<_>>(), [dlc]);
         std::fs::remove_dir_all(folder).unwrap();
     }
 

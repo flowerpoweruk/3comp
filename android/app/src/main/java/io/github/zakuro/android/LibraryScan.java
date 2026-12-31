@@ -15,8 +15,9 @@ import java.util.regex.Pattern;
 
 /**
  * Finds every game in a folder the player picked, for setting several up in one go (BatchSetup). The folder and
- * its subfolders are listed, each .3ds/.cci/.cxi/.cia is read where it is (ExaltSetup.identify, as the setup page reads
- * one file), and a .cia that turns out to be a game's update or DLC is put with its game. Nothing is copied or changed.
+ * its subfolders are listed, each .3ds/.cci/.cxi/.cia, plain or compressed (.zcci/.zcxi/.zcia), is read where it is
+ * (ExaltSetup.identify, as the setup page reads one file), and a .cia that turns out to be a game's update or DLC is
+ * put with its game. Nothing is copied or changed.
  *
  * <p>Only games as they are: a ROM hack is set up from its game's file on the setup page. The part that needs no Android
  * (which files to read, whose update or DLC a title is, one file per game) is apart, so the host's tests can check it
@@ -36,6 +37,7 @@ final class LibraryScan {
         final String name;
         /** its folder below the picked one ("" for the picked folder itself) */
         final String folder;
+        /** what setup writes of it: a compressed dump's plain size */
         final long size;
         File(Uri uri, String name, String folder, long size) { this.uri = uri; this.name = name; this.folder = folder; this.size = size; }
         String path() { return folder.isEmpty() ? name : folder + "/" + name; }
@@ -69,7 +71,8 @@ final class LibraryScan {
     /** Whether a file of this name may be a game, an update or DLC. */
     static boolean candidate(String name) {
         String lower = name.toLowerCase(Locale.ROOT);
-        return lower.endsWith(".3ds") || lower.endsWith(".cci") || lower.endsWith(".cxi") || lower.endsWith(".cia");
+        return lower.endsWith(".3ds") || lower.endsWith(".cci") || lower.endsWith(".cxi") || lower.endsWith(".cia")
+                || lower.endsWith(".zcci") || lower.endsWith(".zcxi") || lower.endsWith(".zcia");
     }
 
     private static final Pattern NOT_A_GAME = Pattern.compile("not a game \\(([0-9A-F]{16})");
@@ -94,15 +97,9 @@ final class LibraryScan {
     /** The game an update is for: the game's high half, the update's low half (ExaltSetup.updateId, the other way). */
     static String gameOfUpdate(String update) { return GAME_HIGH + update.substring(8); }
 
-    /**
-     * Whether DLC may be this game's by its ID alone: the same unique ID (the low half without its last byte, the
-     * variation). Only a first guess, as some games take another title's DLC: the files themselves say (identify).
-     */
-    static boolean dlcMayBe(String dlc, String game) { return dlc.regionMatches(8, game, 8, 6); }
-
-    /** Which of two files that are the same game is kept: a cartridge dump before a .cia, then the larger. */
+    /** Which of two files that are the same game is kept: a cartridge dump before a .cia or .zcia, then the larger. */
     static boolean better(String name, long size, String thanName, long thanSize) {
-        boolean cia = name.toLowerCase(Locale.ROOT).endsWith(".cia"), thanCia = thanName.toLowerCase(Locale.ROOT).endsWith(".cia");
+        boolean cia = name.toLowerCase(Locale.ROOT).endsWith("cia"), thanCia = thanName.toLowerCase(Locale.ROOT).endsWith("cia");
         if (cia != thanCia) return !cia;
         return size > thanSize;
     }
@@ -147,11 +144,12 @@ final class LibraryScan {
         if (files.size() > MAX_FILES) { result.cut = true; files = files.subList(0, MAX_FILES); }
         Map<String, Game> games = new LinkedHashMap<>();
         List<File> updates = new ArrayList<>(), dlcs = new ArrayList<>();
-        List<String> updateIds = new ArrayList<>(), dlcIds = new ArrayList<>();
+        List<String> updateIds = new ArrayList<>();
         for (int i = 0; i < files.size(); i++) {
             if (progress.cancelled()) throw new IOException("Stopped.");
-            File file = files.get(i);
-            progress.say("Reading " + (i + 1) + " of " + files.size() + "\n" + file.path());
+            File listed = files.get(i);
+            progress.say("Reading " + (i + 1) + " of " + files.size() + "\n" + listed.path());
+            File file = new File(listed.uri, listed.name, listed.folder, CompressedDump.plainSize(c, listed.uri, listed.size));
             try {
                 EmblemGames.Entry entry = ExaltSetup.identify(c, file.uri, null);
                 Game had = games.get(entry.id);
@@ -164,7 +162,7 @@ final class LibraryScan {
             } catch (IOException e) {
                 String title = otherTitle(e.getMessage(), file.name);
                 if (isUpdate(title)) { updates.add(file); updateIds.add(title); }
-                else if (isDlc(title)) { dlcs.add(file); dlcIds.add(title); }
+                else if (isDlc(title)) dlcs.add(file);
                 else result.skipped.add(file.path() + ": " + e.getMessage());
             }
         }
@@ -177,15 +175,15 @@ final class LibraryScan {
             if (progress.cancelled()) throw new IOException("Stopped.");
             File dlc = dlcs.get(i);
             progress.say("Matching DLC\n" + dlc.path());
-            Game owner = null;
-            // the game with the DLC's unique ID first; then any other, as a game may take another title's DLC
-            for (int pass = 0; pass < 2 && owner == null; pass++) for (Game game : games.values()) {
-                if (dlcMayBe(dlcIds.get(i), game.entry.id) != (pass == 0)) continue;
-                try { ExaltSetup.identify(c, game.rom.uri, dlc.uri); owner = game; break; }
-                catch (IOException notThisGames) { /* the next game */ }
+            boolean taken = false;
+            // every game that takes it, not the first: the Fire Emblem Fates versions share one DLC file
+            for (Game game : games.values()) {
+                try { ExaltSetup.identify(c, game.rom.uri, dlc.uri); }
+                catch (IOException notThisGames) { continue; }
+                taken = true;
+                if (game.dlc == null) game.dlc = dlc;
             }
-            if (owner == null) result.skipped.add(dlc.path() + ": DLC that no game in this folder takes (it must be decrypted).");
-            else if (owner.dlc == null) owner.dlc = dlc;
+            if (!taken) result.skipped.add(dlc.path() + ": DLC that no game in this folder takes (it must be decrypted).");
         }
         result.games.addAll(games.values());
         return result;

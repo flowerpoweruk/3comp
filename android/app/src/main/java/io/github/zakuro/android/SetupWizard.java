@@ -392,7 +392,7 @@ final class SetupWizard {
     private String fillGame() {
         if (request.expected != null) say("Setting up " + EmblemGames.entry(request.expected).name + " again.");
         if (request.rom == null) {
-            say("Choose your own copy of the game: a decrypted .3ds, .cci or .cia file. 3comp reads which game it is and whether "
+            say("Choose your own copy of the game: a decrypted .3ds, .cci or .cia file (or compressed: .zcci, .zcia). 3comp reads which game it is and whether "
                     + "it has been tested.");
             action("Choose the game file", true, v -> host.pickFile(PICK_GAME));
             if (request.expected == null) {

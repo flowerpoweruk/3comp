@@ -345,8 +345,12 @@ static const uint8_t FADE_KINDS_OF_COLOUR[] = { 0u, 3u, 4u };
 #define STACK_ARGUMENTS 8
 #define FLOAT_ARGUMENTS 16
 #define BLOCK_WORDS 4
-/* a move longer than this in one tick is a jump (a warp, a cut), shown as it is */
-#define JUMP_DISTANCE 48.0f
+/* a move longer than this in one tick is a jump (a warp, a cut), shown as it is. soaring on Latios or
+   Latias flies 50 a tick, a camera's eye and target with it: were that near the limit, one of the two
+   could be halfway and the other not, and the picture would swing back and forth */
+#define JUMP_DISTANCE 64.0f
+/* the same for a 2D layout's pane, whose places are in the screen's units */
+#define PANE_JUMP_DISTANCE 48.0f
 /* how far a view's halfway place may be outside the box its two ticks span, past half the
    tick's move: a cutscene's camera animation bends its curve next to a cut, and half a frame
    there is a place in neither shot */
@@ -529,7 +533,7 @@ static Vec3 n60_between_vec(Vec3 before, Vec3 now, float part) {
     return value;
 }
 /* whether a thing went from before to now in one tick's move, neither still nor a jump */
-static int n60_moved(Vec3 before, Vec3 now) {
+static int n60_moved(Vec3 before, Vec3 now, float jump) {
     float far = 0.0f;
     for (int i = 0; i < 3; i++) {
         float d = now.v[i] - before.v[i];
@@ -537,7 +541,7 @@ static int n60_moved(Vec3 before, Vec3 now) {
         if (d < 0.0f) d = -d;
         if (d > far) far = d;
     }
-    return far > 0.0f && far < JUMP_DISTANCE;
+    return far > 0.0f && far < jump;
 }
 
 static uint32_t n60_frame(Context *ctx) { return ctx->r[13] + FRAME_OFFSET; }
@@ -860,7 +864,7 @@ static void n60_matrix_seen(Context *ctx, uint32_t at, uint32_t source) {
         is.v[i] = seen->now[MATRIX_TRANSLATION[i]];
     }
     /* turned or moved, and not by a jump */
-    seen->moved = (uint8_t)(memcmp(seen->before, seen->now, sizeof now) != 0 && (n60_moved(was, is) || memcmp(&was, &is, sizeof was) == 0)
+    seen->moved = (uint8_t)(memcmp(seen->before, seen->now, sizeof now) != 0 && (n60_moved(was, is, JUMP_DISTANCE) || memcmp(&was, &is, sizeof was) == 0)
         && !n60_turned_a_quarter(seen->before, seen->now));
     seen->tick = n60.tick;
 }
@@ -896,7 +900,7 @@ static void n60_aim_seen(Context *ctx, uint32_t function) {
     /* the point a tick ago is only known when the tick before noted the call too */
     if (seen->tick != n60.tick) seen->before = seen->tick + 1 == n60.tick ? seen->now : point;
     seen->now = point;
-    seen->moved = (uint8_t)n60_moved(seen->before, seen->now);
+    seen->moved = (uint8_t)n60_moved(seen->before, seen->now, JUMP_DISTANCE);
     seen->tick = n60.tick;
     seen->call = n60_call_here(ctx, function);
     seen->call.aims = 1;
@@ -1224,7 +1228,7 @@ static void n60_pane_seen(Context *ctx, uint32_t pane) {
     /* a new entry has tick 0, which no tick is: the first tick counts from 1 */
     seen->before = seen->tick != 0 && seen->tick + 1 == n60.tick ? seen->now : now;
     seen->now = now;
-    seen->moved = (uint8_t)((n60_flags() & N60_PANES) && n60_moved(seen->before, seen->now));
+    seen->moved = (uint8_t)((n60_flags() & N60_PANES) && n60_moved(seen->before, seen->now, PANE_JUMP_DISTANCE));
     seen->tick = n60.tick;
     n60.panes_moved += seen->moved;
 }
@@ -1362,7 +1366,7 @@ static int n60_measure(Context *ctx) {
         Place *seen = &n60.places[i];
         if (seen->tick != n60.tick) continue;
         seen->now = n60_read_vec(ctx, seen->at);
-        seen->moved = (uint8_t)((flags & N60_MODELS) && n60_moved(seen->before, seen->now));
+        seen->moved = (uint8_t)((flags & N60_MODELS) && n60_moved(seen->before, seen->now, JUMP_DISTANCE));
         away += seen->moved;
     }
     for (int i = 0; i < n60.layout_frame_count; i++) {

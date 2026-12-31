@@ -166,12 +166,18 @@ final class EmblemGames {
         return wanted;
     }
 
+    /**
+     * Fire Emblem Fates Special Edition, Japan: not in the list (none of its rows are made for it), but HD movies
+     * reads a game's movies from the player's own file and finds them in the video by their pictures, so it has them.
+     */
+    private static final String FATES_SPECIAL_JP = "000400000012DE00";
+
     /** The entry of the game a file turned out to be: the known one, or one made from what the file says. */
     static Entry identified(String id, String code, String name) {
         Entry e = entry(id);
         if (e != null) return e;
         String shown = name.isEmpty() ? code.isEmpty() ? id : code : name;
-        return new Entry(id, shown, "Not in 3comp's list", code, false, null, new String[0][], false, false, false, false);
+        return new Entry(id, shown, "Not in 3comp's list", code, false, null, new String[0][], FATES_SPECIAL_JP.equalsIgnoreCase(id), false, false, false);
     }
 
     /** Keeps the entry of a game being set up that 3comp doesn't know. */

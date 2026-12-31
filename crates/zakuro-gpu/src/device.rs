@@ -17,8 +17,12 @@ pub struct SharedDevice {
     /// whether the device does logic ops, and counts pipeline statistics.
     pub(crate) logic_ops: bool,
     pub(crate) statistics: bool,
-    /// the blend state draws set as they go.
+    /// the state draws set as they go.
     pub(crate) dynamic: crate::raster::hardware::Dynamic,
+    /// whether the renderer uses Vulkan 1.3 on the device, see has_vulkan13 in the renderer.
+    pub(crate) vulkan13: bool,
+    /// whether a pipeline can be asked for only when the cache has it.
+    pub(crate) cache_control: bool,
 }
 
 impl SharedDevice {

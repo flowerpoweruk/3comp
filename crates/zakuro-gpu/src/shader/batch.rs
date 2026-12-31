@@ -70,6 +70,7 @@ pub(super) type Triangle = [[Vec4; OUTPUT_REGISTERS]; 3];
 pub(super) struct Emitters {
     slot: [usize; LANES],
     completes: [bool; LANES],
+    inverted: [bool; LANES],
     slots: [Triangle; LANES],
     pub(super) triangles: [Vec<Triangle>; LANES],
 }
@@ -79,6 +80,7 @@ impl Emitters {
         Emitters {
             slot: [0; LANES],
             completes: [false; LANES],
+            inverted: [false; LANES],
             slots: [[[[0.0; 4]; OUTPUT_REGISTERS]; 3]; LANES],
             triangles: std::array::from_fn(|_| Vec::new()),
         }
@@ -89,6 +91,7 @@ impl Emitters {
     pub(super) fn reset(&mut self) {
         self.slot = [0; LANES];
         self.completes = [false; LANES];
+        self.inverted = [false; LANES];
         self.slots = [[[[0.0; 4]; OUTPUT_REGISTERS]; 3]; LANES];
         self.triangles.iter_mut().for_each(Vec::clear);
     }
@@ -187,7 +190,7 @@ fn emit(batch: &Batch, program: &Program, active: u8, emitters: &mut Emitters) {
     }
     for lane in (0..LANES).filter(|lane| active & (1 << lane) != 0) {
         if emitters.completes[lane] {
-            let triangle = emitters.slots[lane];
+            let triangle = super::completed(&emitters.slots[lane], emitters.inverted[lane]);
             emitters.triangles[lane].push(triangle);
         }
     }
@@ -242,9 +245,11 @@ fn execute(
             OpCode::SetEmit => {
                 if let Some(emitters) = emitters.as_deref_mut() {
                     let (slot, completes) = (op.instruction.emit_vertex().min(2), op.instruction.emit_primitive());
+                    let inverted = op.instruction.emit_inverted();
                     for lane in (0..LANES).filter(|lane| active & (1 << lane) != 0) {
                         emitters.slot[lane] = slot;
                         emitters.completes[lane] = completes;
+                        emitters.inverted[lane] = inverted;
                     }
                 }
                 pc += 1;

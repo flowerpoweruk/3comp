@@ -20,7 +20,8 @@ import java.util.zip.ZipInputStream;
 
 /**
  * EmblemDS's setup from the player's own files: a game as a decrypted .3ds/.cci/.cia
- * and, optionally, its DLC .cia. The files are copied into the app; the native side (crates/zakuro-android/src/setup.rs)
+ * and, optionally, its DLC .cia, or any of them as Azahar compresses it (CompressedDump). The files are copied into
+ * the app, plain; the native side (crates/zakuro-android/src/setup.rs)
  * says which game it is, recompiles the game's code into title.so with the compiler the APK carries and, for
  * Awakening, builds the feet and Naga's Tear layers; then the game is installed (GameImport.installBuilt), with its
  * layers, and its cartridge art is read for the picker. Nothing of any game comes with the app.
@@ -101,12 +102,17 @@ final class ExaltSetup {
         static Space of(Context c, Request r) {
             long extras = 0;
             for (Extra e : r.extras) extras += known(c, e.uri);
-            return new Space(known(c, r.rom) + known(c, r.dlc), known(c, r.update), extras, r.toCard);
+            return new Space(written(c, r.rom) + written(c, r.dlc), written(c, r.update), extras, r.toCard);
         }
 
         private static long known(Context c, Uri uri) {
             if (uri == null) return 0;
             return "file".equals(uri.getScheme()) ? new File(uri.getPath()).length() : Math.max(0, size(c, uri));
+        }
+
+        /** What a dump's copy takes: a compressed one is written out plain. */
+        private static long written(Context c, Uri uri) {
+            return uri == null ? 0 : CompressedDump.plainSize(c, uri, known(c, uri));
         }
 
         /** Why the setup doesn't fit, or null when it does. */
@@ -221,10 +227,14 @@ final class ExaltSetup {
         return -1;
     }
 
+    /** Copies a picked dump to to, plain: a compressed one (CompressedDump) is decompressed as it is copied. */
     static void copy(Context c, Uri from, File to, String what, Ui ui) throws IOException {
-        long total = size(c, from), done = 0, shown = 0;
+        long done = 0, shown = 0;
+        CompressedDump dump = CompressedDump.open(c, from);
+        long total = dump != null ? dump.size() : size(c, from);
+        String copying = dump != null ? "Decompressing" : "Copying";
         ContentResolver r = c.getContentResolver();
-        try (InputStream in = r.openInputStream(from); OutputStream out = new FileOutputStream(to)) {
+        try (InputStream in = dump != null ? dump : r.openInputStream(from); OutputStream out = new FileOutputStream(to)) {
             if (in == null) throw new IOException("The " + what + " can't be read.");
             byte[] buffer = new byte[1 << 20];
             for (int n; (n = in.read(buffer)) > 0; ) {
@@ -234,7 +244,7 @@ final class ExaltSetup {
                 long now = System.currentTimeMillis();
                 if (now - shown > 250) {
                     shown = now;
-                    String text = String.format(Locale.ROOT, "Copying the %s… %d%s", what, total > 0 ? done * 100 / total : done >> 20, total > 0 ? "%" : " MB");
+                    String text = String.format(Locale.ROOT, "%s the %s… %d%s", copying, what, total > 0 ? done * 100 / total : done >> 20, total > 0 ? "%" : " MB");
                     if (total > 0) ui.say(text, (double) done / total); else ui.say(text);
                 }
             }

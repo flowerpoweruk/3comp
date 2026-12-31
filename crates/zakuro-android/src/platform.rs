@@ -92,8 +92,13 @@ pub fn init_log() {
         std::env::set_var("ZAKURO_GPU_TIMES", "1");
         log::info!("GPU timing on (debug.zakuro.gpu_times)");
     }
-    // development switches for the GPU's shading, see ZAKURO_ROBUST and ZAKURO_NO_RAW in zakuro-gpu
-    for (property, variable) in [(c"debug.zakuro.robust", "ZAKURO_ROBUST"), (c"debug.zakuro.no_raw", "ZAKURO_NO_RAW"), (c"debug.zakuro.no_heap", "ZAKURO_NO_HEAP")] {
+    // development switches for the GPU's shading, see ZAKURO_ROBUST, ZAKURO_NO_RAW and ZAKURO_VULKAN_1_1 in zakuro-gpu
+    for (property, variable) in [
+        (c"debug.zakuro.robust", "ZAKURO_ROBUST"),
+        (c"debug.zakuro.no_raw", "ZAKURO_NO_RAW"),
+        (c"debug.zakuro.no_heap", "ZAKURO_NO_HEAP"),
+        (c"debug.zakuro.vulkan_1_1", "ZAKURO_VULKAN_1_1"),
+    ] {
         if system_property(property).as_deref() == Some("1") {
             std::env::set_var(variable, "1");
             log::warn!("{variable} on ({})", property.to_string_lossy());
@@ -393,6 +398,12 @@ pub fn fast_forward(app: &AndroidApp, level: i32) {
         env.call_method(activity, "updateFastForward", "(I)V", &[JValue::Int(level)]).map(|_| ())
     });
 }
+/// Which screen each display has from now on: the menu and the device HUD follow the bottom one.
+pub fn screens_swapped(app: &AndroidApp, on: bool) {
+    let _ = with_activity(app, |env, activity| {
+        env.call_method(activity, "updateSwappedScreens", "(Z)V", &[JValue::Bool(on.into())]).map(|_| ())
+    });
+}
 /// The second display's surface `generation` failed for good (`reason`, shown to the player):
 /// Game closes it and tries again later, unless it has replaced that surface since.
 pub fn close_second_display(app: &AndroidApp, generation: i32, reason: &str) {
@@ -500,6 +511,22 @@ pub fn rotation(app: &AndroidApp) -> Result<i32, String> {
             .l()?;
         env.call_method(display, "getRotation", "()I", &[])?.i()
     })
+}
+
+/// The refresh rates, Hz, of the display the game's window is on (Game.displayRefreshRates).
+pub fn display_refresh_rates(app: &AndroidApp) -> Result<Vec<f32>, String> {
+    with_activity(app, |env, activity| {
+        let rates = env.call_method(activity, "displayRefreshRates", "()[F", &[])?.l()?;
+        let rates = jni::objects::JFloatArray::from(rates);
+        let mut out = vec![0.0; env.get_array_length(&rates)? as usize];
+        env.get_float_array_region(&rates, 0, &mut out)?;
+        Ok(out)
+    })
+}
+
+/// The refresh rate, Hz, of the mode that display is in now (Game.displayRefreshRate).
+pub fn display_refresh_rate(app: &AndroidApp) -> Result<f32, String> {
+    with_activity(app, |env, activity| env.call_method(activity, "displayRefreshRate", "()F", &[])?.f())
 }
 
 pub fn finish(app: &AndroidApp) {

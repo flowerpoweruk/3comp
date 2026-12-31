@@ -42,6 +42,8 @@ libloading = "0.8"
 jni = "0.21"
 # the flight log's ring file (flight.rs), mapped so its lines outlive a crash
 memmap2.workspace = true
+# compressed.rs hands Java the bytes of a compressed dump
+bytemuck.workspace = true
 log = "0.4"
 ndk = { version = "0.9", features = ["audio", "media", "rwh_06", "api-level-28"] }
 ndk-sys = "0.6"
@@ -53,5 +55,5 @@ zakuro-gpu = { path = "../zakuro-gpu", features = ["vulkan"] }
 exalt-mods = { path = "../exalt-mods" }
 # Omega Ruby and Alpha Sapphire game-code overrides
 oras-mods = { path = "../oras-mods" }
-recomp3ds = { git = "https://github.com/teton-dev/3dsrecomp", rev = "d039c0a1554ee9cdfe8919dba778e2ffc37eac59" }
+recomp3ds = { git = "https://github.com/teton-dev/3dsrecomp", rev = "dfaacfaf87a733b6c49a91c969a12e41b90527d4" }
 zakuro-fs = { path = "../zakuro-fs" }

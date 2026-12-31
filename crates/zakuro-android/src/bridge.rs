@@ -20,7 +20,8 @@ pub enum Command {
     /// they changed (Game.askLoadAnyway)
     LoadAnyway(u8),
     Recalibrate,
-    Swap,
+    /// The screens trade places (None), or are set to (Game.useSwappedScreens).
+    Swap(Option<bool>),
     Exit,
     /// Recall Fate: back to the start of that turn's player phase (Fire Emblem Awakening)
     Recall(u16),
@@ -246,7 +247,13 @@ fn decode(command: i32) -> Option<Command> {
         2 => Command::Load(slot),
         3 => Command::Restart,
         4 => Command::Recalibrate,
-        5 => Command::Swap,
+        // Game.useSwappedScreens: 1 for as they are, 2 for swapped; 0 trades them
+        5 => Command::Swap(match slot {
+            0 => None,
+            1 => Some(false),
+            2 => Some(true),
+            _ => return None,
+        }),
         6 => Command::Resume,
         7 => Command::Exit,
         9 => Command::LoadAnyway(slot),

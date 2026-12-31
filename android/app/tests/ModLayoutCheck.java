@@ -43,6 +43,15 @@ public final class ModLayoutCheck {
         catch (IOException expected) { check(expected.getMessage().contains(why), expected.getMessage()); }
     }
 
+    /** The refusal of a folder names the file and what it is for, whether or not the game is set up. */
+    private static void refusedAs(File folder, String file, String purpose) throws IOException {
+        ImportPlan.Entry entry = new ImportPlan.Entry(folder.getPath(), folder.getName(), true, -1);
+        for (boolean setUp : new boolean[]{true, false}) {
+            String why = ModLayout.refusal(new FolderSource(), entry, "archive", US, setUp);
+            check(why.contains(file) && why.contains(purpose) && !why.contains("could be placed") && !why.contains("can be placed"), why);
+        }
+    }
+
     private static Set<String> set(String... items) { return new TreeSet<>(Arrays.asList(items)); }
 
     /** Mods with none of the layout folders, as GameBanana has them: loose game files and code patches under other names. */
@@ -95,6 +104,14 @@ public final class ModLayoutCheck {
         File save = new File(base, "save");
         file(save, "main", "s"); file(save, "8", "g"); file(save, "Custom.chpack", "c");
         check(detect(save, US, PRODUCT.get(US), ROMFS) == null, "a save and a character pack are no mod");
+        // Copper Luigi (GameBanana mod 663074), a CTGP-7 character pack, and a plugin: the refusal says what they are for
+        File copper = new File(base, "copper_luigi_v2");
+        file(copper, "Copper_Luigi_V2.CHPACK", "SARC"); file(copper, "ReadMe_CU_LG_V2.txt", "r");
+        check(detect(copper, US, PRODUCT.get(US), ROMFS) == null, "a character pack is no mod");
+        refusedAs(copper, "Copper_Luigi_V2.CHPACK", "CTGP-7");
+        File plugin = new File(base, "plugin");
+        file(plugin, "luma/plugins/" + US + "/cheats.3gx", "3GX$0002");
+        refusedAs(plugin, "cheats.3gx", "plugin");
         // another game's title folder is left out
         File elsewhere = new File(base, "elsewhere");
         file(elsewhere, EU + "/Gsfc_RainbowRoad.szs", "r");

@@ -123,6 +123,9 @@ mod tests {
         // Ocarina of Time 3D, and Fates: Conquest at any revision
         assert_eq!(Game::identify(0x0004_0000_0003_3500, "CTR-P-AQEE", 0), Ok(Game::Plain));
         assert_eq!(Game::identify(exalt_mods::FATES_CONQUEST_USA, "CTR-P-BFYE", 1), Ok(Game::Plain));
+        // and the Special Editions of Japan and Europe
+        assert_eq!(Game::identify(0x0004_0000_0012_DE00, "CTR-P-BFZJ", 0), Ok(Game::Plain));
+        assert_eq!(Game::identify(0x0004_0000_0017_A800, "CTR-P-BFZP", 0), Ok(Game::Plain));
         // an update, DLC, a demo and a system title are not games
         for id in [0x0004_000E_0003_3500, 0x0004_008C_0003_3500, 0x0004_0002_0003_3500, 0x0004_0010_0002_1000] {
             assert!(Game::identify(id, "", 0).unwrap_err().contains("not a game"));

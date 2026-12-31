@@ -938,8 +938,8 @@ impl SetPools {
             if fresh {
                 let sizes = [
                     (vk::DescriptorType::COMBINED_IMAGE_SAMPLER, 3),
-                    (vk::DescriptorType::UNIFORM_BUFFER, 1),
-                    (vk::DescriptorType::STORAGE_BUFFER, 4),
+                    (vk::DescriptorType::UNIFORM_BUFFER, 2),
+                    (vk::DescriptorType::STORAGE_BUFFER, 3),
                     (vk::DescriptorType::STORAGE_IMAGE, 3),
                     (vk::DescriptorType::SAMPLED_IMAGE, 2),
                 ]
@@ -1122,7 +1122,7 @@ fn warms_programs() -> bool {
 const MOST_KEYS: usize = 4096;
 const MOST_KEY_BYTES: u64 = 16 << 20;
 const KEYS_MAGIC: &[u8; 4] = b"ZKPK";
-const KEYS_VERSION: u32 = 1;
+const KEYS_VERSION: u32 = 2;
 /// bytes of one key in the file.
 const KEY_BYTES: usize = 1 + 1 + 4 + 4 + FRAGMENT_CONSTANTS * 4;
 
@@ -1145,9 +1145,14 @@ const LOGIC_OPS: [LogicOp; 16] = [
     LogicOp::OrInverted,
 ];
 
-/// what a keys file made for another shape of key or blend state is told by.
+/// what a keys file made for another shape of key or other dynamic state is told by.
 fn keys_header(dynamic: Dynamic) -> u32 {
-    FRAGMENT_CONSTANTS as u32 | (dynamic.blend as u32) << 8 | (dynamic.logic_op as u32) << 9
+    FRAGMENT_CONSTANTS as u32 | (dynamic.blend as u32) << 8 | (dynamic.logic_op as u32) << 9 | (!dynamic.state as u32) << 10
+}
+
+/// the bytes of a key in a keys file, which ends in its fixed state where it has one.
+fn key_bytes(dynamic: Dynamic) -> usize {
+    KEY_BYTES + if dynamic.state { 0 } else { 4 }
 }
 
 /// the file of keys that goes with a pipeline cache's.
@@ -1158,7 +1163,7 @@ fn keys_path(cache: &std::path::Path) -> std::path::PathBuf {
 /// the keys as a file holds them. translated vertex stages hold a module of
 /// this run and can't be rebuilt, those keys are left out.
 fn encode_keys(keys: &[PipelineKey], dynamic: Dynamic) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(12 + keys.len() * KEY_BYTES);
+    let mut bytes = Vec::with_capacity(12 + keys.len() * key_bytes(dynamic));
     bytes.extend_from_slice(KEYS_MAGIC);
     bytes.extend_from_slice(&KEYS_VERSION.to_le_bytes());
     bytes.extend_from_slice(&keys_header(dynamic).to_le_bytes());
@@ -1175,6 +1180,9 @@ fn encode_keys(keys: &[PipelineKey], dynamic: Dynamic) -> Vec<u8> {
         for constant in key.fragment {
             bytes.extend_from_slice(&constant.to_le_bytes());
         }
+        if !dynamic.state {
+            bytes.extend_from_slice(&key.fixed.map_or(u32::MAX, FixedState::encode).to_le_bytes());
+        }
     }
     bytes
 }
@@ -1187,11 +1195,11 @@ fn decode_keys(bytes: &[u8], dynamic: Dynamic) -> Vec<PipelineKey> {
         return Vec::new();
     }
     let body = &bytes[12..];
-    if body.len() % KEY_BYTES != 0 {
+    if body.len() % key_bytes(dynamic) != 0 {
         return Vec::new();
     }
     let mut keys = Vec::new();
-    for record in body.chunks_exact(KEY_BYTES).take(MOST_KEYS) {
+    for record in body.chunks_exact(key_bytes(dynamic)).take(MOST_KEYS) {
         let word = |at: usize| u32::from_le_bytes([record[at], record[at + 1], record[at + 2], record[at + 3]]);
         let (flags, logic) = (record[0], record[1]);
         let vertex = match flags >> 2 {
@@ -1208,7 +1216,15 @@ fn decode_keys(bytes: &[u8], dynamic: Dynamic) -> Vec<PipelineKey> {
         for (i, constant) in fragment.iter_mut().enumerate() {
             *constant = word(10 + i * 4);
         }
-        keys.push(PipelineKey { blend: (flags & 1 != 0).then(|| word(6)), logic_op, mask: word(2), depth: flags & 2 != 0, vertex, fragment });
+        let fixed = if dynamic.state {
+            None
+        } else {
+            match FixedState::decode(word(KEY_BYTES)) {
+                Some(fixed) => Some(fixed),
+                None => return Vec::new(),
+            }
+        };
+        keys.push(PipelineKey { blend: (flags & 1 != 0).then(|| word(6)), logic_op, mask: word(2), depth: flags & 2 != 0, vertex, fragment, fixed });
     }
     keys
 }
@@ -1835,6 +1851,71 @@ struct PipelineKey {
     /// the fragment shader's specialization constants, what decides its
     /// shape, the combiners, the units, lighting, the alpha test, depth.
     fragment: [u32; FRAGMENT_CONSTANTS],
+    /// what draws set as they go with Vulkan 1.3, on a device without it.
+    fixed: Option<FixedState>,
+}
+
+/// the state Vulkan 1.3 has each draw set, which on a device without it is part of the
+/// draw's pipeline (Dynamic::state): culling, the topology, the depth test and the stencil
+/// test's ops. the stencil masks and reference are set by draws on every device.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct FixedState {
+    cull: vk::CullModeFlags,
+    topology: vk::PrimitiveTopology,
+    depth_test: bool,
+    depth_compare: vk::CompareOp,
+    depth_write: bool,
+    /// the three ops of the stencil op register and the test's compare, when testing.
+    stencil: Option<(u32, u32)>,
+}
+
+// ash's types have no Debug of their own in this build
+impl std::fmt::Debug for FixedState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "FixedState({:#X})", self.encode())
+    }
+}
+
+impl FixedState {
+    /// the bits of the stencil op register that hold its three ops.
+    const STENCIL_OPS: u32 = 0x777;
+
+    /// as a keys file holds it.
+    fn encode(self) -> u32 {
+        let (ops, compare) = self.stencil.unwrap_or_default();
+        self.cull.as_raw()
+            | (self.topology.as_raw() as u32) << 2
+            | (self.depth_test as u32) << 6
+            | (self.depth_write as u32) << 7
+            | (self.depth_compare.as_raw() as u32) << 8
+            | (self.stencil.is_some() as u32) << 11
+            | compare << 12
+            | ops << 16
+    }
+
+    /// what encode made, none for anything else.
+    fn decode(word: u32) -> Option<FixedState> {
+        let topology = match (word >> 2) & 0xF {
+            3 => vk::PrimitiveTopology::TRIANGLE_LIST,
+            4 => vk::PrimitiveTopology::TRIANGLE_STRIP,
+            5 => vk::PrimitiveTopology::TRIANGLE_FAN,
+            _ => return None,
+        };
+        let state = FixedState {
+            cull: vk::CullModeFlags::from_raw(word & 3),
+            topology,
+            depth_test: word & (1 << 6) != 0,
+            depth_compare: COMPARES.into_iter().find(|compare| compare.as_raw() as u32 == (word >> 8) & 7)?,
+            depth_write: word & (1 << 7) != 0,
+            stencil: (word & (1 << 11) != 0).then_some(((word >> 16) & Self::STENCIL_OPS, (word >> 12) & 7)),
+        };
+        (state.encode() == word).then_some(state)
+    }
+}
+
+/// one of the three ops of the stencil op register.
+fn stencil_op(raw: u32) -> vk::StencilOp {
+    vk::StencilOp::from_raw((raw & 7) as i32)
 }
 
 /// the fragment shader's specialization constants, as raster.frag numbers
@@ -1880,6 +1961,9 @@ pub(crate) struct Dynamic {
     pub(crate) blend: bool,
     /// the logic op on or off, and which.
     pub(crate) logic_op: bool,
+    /// the depth and stencil tests and their ops, culling and the topology, which Vulkan
+    /// 1.3 has draws set. without it they are part of each pipeline, see FixedState.
+    pub(crate) state: bool,
 }
 
 /// every generic pipeline a draw can need when the blend state is dynamic,
@@ -1896,7 +1980,7 @@ fn generic_keys(shades: bool) -> Vec<PipelineKey> {
                         fragment[25] = procedural;
                         fragment[26] = lighting;
                         fragment[28] = writes;
-                        keys.push(PipelineKey { blend: None, logic_op: None, mask: 0xF, depth, vertex, fragment });
+                        keys.push(PipelineKey { blend: None, logic_op: None, mask: 0xF, depth, vertex, fragment, fixed: None });
                     }
                 }
             }
@@ -2044,7 +2128,7 @@ impl Compiler {
         layout: vk::PipelineLayout,
         fragments: [vk::ShaderModule; 2],
         dynamic: Dynamic,
-        depth_format: vk::Format,
+        target: Target,
     ) -> Compiler {
         let waiting = Queue {
             translations: VecDeque::new(),
@@ -2071,7 +2155,7 @@ impl Compiler {
                 let (jobs, sent, device, kept) = (queue.clone(), sent.clone(), device.clone(), kept.clone());
                 thread::Builder::new()
                     .name("shader compiler".into())
-                    .spawn(move || compile(&jobs, &sent, &device, cache, kept.as_deref(), layout, fragments, dynamic, depth_format))
+                    .spawn(move || compile(&jobs, &sent, &device, cache, kept.as_deref(), layout, fragments, dynamic, target))
                     .ok()
             })
             .collect();
@@ -2203,7 +2287,7 @@ fn compile(
     layout: vk::PipelineLayout,
     fragments: [vk::ShaderModule; 2],
     dynamic: Dynamic,
-    depth_format: vk::Format,
+    target: Target,
 ) {
     let (queue, ready) = jobs;
     let lock = || queue.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2247,7 +2331,7 @@ fn compile(
         };
         drop(waiting);
         let compiles = matches!(job, Job::Compile(..));
-        let made = work(job, device, cache, layout, fragments, dynamic, depth_format);
+        let made = work(job, device, cache, layout, fragments, dynamic, target);
         let mut waiting = lock();
         waiting.compiled += compiles as usize;
         if warmed {
@@ -2276,7 +2360,7 @@ fn work(
     layout: vk::PipelineLayout,
     fragments: [vk::ShaderModule; 2],
     dynamic: Dynamic,
-    depth_format: vk::Format,
+    target: Target,
 ) -> Made {
     let started = std::time::Instant::now();
     match job {
@@ -2306,7 +2390,7 @@ fn work(
         }
         Job::Compile(key, module) => {
             let modules = [module, fragment_module(fragments, &key)];
-            let made = compile_pipeline(device, cache, layout, modules, &key, vk::PipelineCreateFlags::empty(), dynamic, depth_format);
+            let made = compile_pipeline(device, cache, layout, modules, &key, vk::PipelineCreateFlags::empty(), dynamic, target);
             log::debug!(
                 target: "zakuro_gpu::pipelines",
                 "compiled a pipeline while drawing went on, in {:.1} ms",
@@ -2317,8 +2401,253 @@ fn work(
     }
 }
 
+/// records barriers, Vulkan 1.3's or, on a device without it, the same ones in the
+/// first version's command: the stages and accesses the renderer names have the same
+/// bits in both, and no stage is the top of the pipeline there.
+///
+/// # Safety
+/// recording, outside rendering.
+unsafe fn barriers(device: &ash::Device, vulkan13: bool, commands: vk::CommandBuffer, memory: &[vk::MemoryBarrier2<'_>], images: &[vk::ImageMemoryBarrier2<'_>]) {
+    if vulkan13 {
+        let info = vk::DependencyInfo::default().memory_barriers(memory).image_memory_barriers(images);
+        // SAFETY: the caller's
+        unsafe { device.cmd_pipeline_barrier2(commands, &info) };
+        return;
+    }
+    let stages = |stages: vk::PipelineStageFlags2| match stages {
+        vk::PipelineStageFlags2::NONE => vk::PipelineStageFlags::TOP_OF_PIPE,
+        stages => vk::PipelineStageFlags::from_raw(stages.as_raw() as u32),
+    };
+    let access = |access: vk::AccessFlags2| vk::AccessFlags::from_raw(access.as_raw() as u32);
+    let (mut from, mut to) = (vk::PipelineStageFlags::empty(), vk::PipelineStageFlags::empty());
+    let memory: Vec<_> = memory
+        .iter()
+        .map(|b| {
+            from |= stages(b.src_stage_mask);
+            to |= stages(b.dst_stage_mask);
+            vk::MemoryBarrier::default().src_access_mask(access(b.src_access_mask)).dst_access_mask(access(b.dst_access_mask))
+        })
+        .collect();
+    let images: Vec<_> = images
+        .iter()
+        .map(|b| {
+            from |= stages(b.src_stage_mask);
+            to |= stages(b.dst_stage_mask);
+            vk::ImageMemoryBarrier::default()
+                .src_access_mask(access(b.src_access_mask))
+                .dst_access_mask(access(b.dst_access_mask))
+                .old_layout(b.old_layout)
+                .new_layout(b.new_layout)
+                .src_queue_family_index(b.src_queue_family_index)
+                .dst_queue_family_index(b.dst_queue_family_index)
+                .image(b.image)
+                .subresource_range(b.subresource_range)
+        })
+        .collect();
+    // SAFETY: the caller's
+    unsafe { device.cmd_pipeline_barrier(commands, from, to, vk::DependencyFlags::empty(), &memory, &[], &images) };
+}
+
+/// an image a rendering draws into, in the general layout: cleared first or kept as it
+/// is, and stored after or, what nothing reads again, not.
+#[derive(Clone, Copy)]
+struct Attachment {
+    view: vk::ImageView,
+    clear: Option<vk::ClearValue>,
+    store: vk::AttachmentStoreOp,
+}
+
+/// what the images a draw pipeline draws into are: Vulkan 1.3's dynamic rendering is told
+/// their formats, a device without it the render pass, see Passes.
+#[derive(Clone, Copy)]
+struct Target {
+    /// what depth buffers are drawn into, see depth_format.
+    depth_format: vk::Format,
+    /// the passes pipelines are made against, without and with a depth buffer.
+    passes: Option<[vk::RenderPass; 2]>,
+}
+
+/// what a render pass does with its images, which is all its passes differ in.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct PassShape {
+    color: Option<vk::AttachmentLoadOp>,
+    depth: Option<(vk::AttachmentLoadOp, vk::AttachmentStoreOp)>,
+}
+
+/// the render passes and framebuffers a device without Vulkan 1.3 draws with, where
+/// one with it begins a rendering with the images alone. every image is in the general
+/// layout before, during and after, as there, so a pass moves none.
+struct Passes {
+    device: ash::Device,
+    depth_format: vk::Format,
+    /// what pipelines are made against, without and with a depth buffer: a pass they
+    /// draw in differs from it only in what it loads and stores, which they are not told.
+    compatible: [vk::RenderPass; 2],
+    passes: HashMap<PassShape, vk::RenderPass>,
+    /// by the color and depth views, null for none, and the size. forget takes out those
+    /// of an image that goes.
+    framebuffers: std::cell::RefCell<HashMap<(vk::ImageView, vk::ImageView, u32, u32), vk::Framebuffer>>,
+    /// whether a pass was begun and not ended: one that could not begin has nothing to end.
+    open: bool,
+}
+
+impl Passes {
+    fn new(device: ash::Device, depth_format: vk::Format) -> Result<Passes, String> {
+        let (load, store) = (vk::AttachmentLoadOp::LOAD, vk::AttachmentStoreOp::STORE);
+        let shapes = [PassShape { color: Some(load), depth: None }, PassShape { color: Some(load), depth: Some((load, store)) }];
+        let color = render_pass(&device, depth_format, shapes[0])?;
+        let both = render_pass(&device, depth_format, shapes[1]).inspect_err(|_| {
+            // SAFETY: just made, used by nothing
+            unsafe { device.destroy_render_pass(color, None) }
+        })?;
+        let passes = HashMap::from([(shapes[0], color), (shapes[1], both)]);
+        Ok(Passes { device, depth_format, compatible: [color, both], passes, framebuffers: Default::default(), open: false })
+    }
+
+    /// begins a pass into the images given, over a framebuffer as large as the area reaches.
+    ///
+    /// # Safety
+    /// recording, outside a pass, the area inside every image, each in the general layout.
+    unsafe fn begin(&mut self, commands: vk::CommandBuffer, area: vk::Rect2D, color: Option<Attachment>, depth: Option<Attachment>) -> Result<(), String> {
+        let load = |a: &Attachment| if a.clear.is_some() { vk::AttachmentLoadOp::CLEAR } else { vk::AttachmentLoadOp::LOAD };
+        let shape = PassShape { color: color.as_ref().map(load), depth: depth.as_ref().map(|a| (load(a), a.store)) };
+        let pass = match self.passes.get(&shape) {
+            Some(&pass) => pass,
+            None => {
+                let pass = render_pass(&self.device, self.depth_format, shape)?;
+                self.passes.insert(shape, pass);
+                pass
+            }
+        };
+        let views = (color.map_or(vk::ImageView::null(), |a| a.view), depth.map_or(vk::ImageView::null(), |a| a.view));
+        let (width, height) = (area.offset.x as u32 + area.extent.width, area.offset.y as u32 + area.extent.height);
+        let mut framebuffers = self.framebuffers.borrow_mut();
+        let framebuffer = match framebuffers.get(&(views.0, views.1, width, height)) {
+            Some(&framebuffer) => framebuffer,
+            None => {
+                let attachments: Vec<_> = [views.0, views.1].into_iter().filter(|&view| view != vk::ImageView::null()).collect();
+                let info = vk::FramebufferCreateInfo::default().render_pass(pass).attachments(&attachments).width(width).height(height).layers(1);
+                // SAFETY: views of the device's images, each at least as large
+                let framebuffer = unsafe { self.device.create_framebuffer(&info, None) }.map_err(vk_error("create a framebuffer"))?;
+                framebuffers.insert((views.0, views.1, width, height), framebuffer);
+                framebuffer
+            }
+        };
+        // one for each image, in the pass's order, read only for those it clears
+        let clears: Vec<_> = color.iter().chain(&depth).map(|a| a.clear.unwrap_or_default()).collect();
+        let info = vk::RenderPassBeginInfo::default().render_pass(pass).framebuffer(framebuffer).render_area(area).clear_values(&clears);
+        // SAFETY: the caller's
+        unsafe { self.device.cmd_begin_render_pass(commands, &info, vk::SubpassContents::INLINE) };
+        self.open = true;
+        Ok(())
+    }
+
+    /// ends the pass begin began, if it did.
+    ///
+    /// # Safety
+    /// recording the command buffer begin was given.
+    unsafe fn end(&mut self, commands: vk::CommandBuffer) {
+        if std::mem::take(&mut self.open) {
+            // SAFETY: begun in this command buffer
+            unsafe { self.device.cmd_end_render_pass(commands) };
+        }
+    }
+
+    /// destroys the framebuffers over a view that is about to go.
+    ///
+    /// # Safety
+    /// the GPU is done with the view's image.
+    unsafe fn forget(&self, view: vk::ImageView) {
+        if view == vk::ImageView::null() {
+            // what stands for no image in a framebuffer's key
+            return;
+        }
+        self.framebuffers.borrow_mut().retain(|&(color, depth, ..), &mut framebuffer| {
+            let kept = color != view && depth != view;
+            if !kept {
+                // SAFETY: the caller's
+                unsafe { self.device.destroy_framebuffer(framebuffer, None) };
+            }
+            kept
+        });
+    }
+
+    /// # Safety
+    /// the GPU is idle and nothing made against the passes is left.
+    unsafe fn destroy(&self) {
+        // SAFETY: the caller's
+        unsafe {
+            for (_, framebuffer) in self.framebuffers.borrow_mut().drain() {
+                self.device.destroy_framebuffer(framebuffer, None);
+            }
+            for &pass in self.passes.values() {
+                self.device.destroy_render_pass(pass, None);
+            }
+        }
+    }
+}
+
+/// a render pass of one subpass over a color image, a depth and stencil image or both,
+/// in the general layout throughout.
+fn render_pass(device: &ash::Device, depth_format: vk::Format, shape: PassShape) -> Result<vk::RenderPass, String> {
+    let attachment = |format, load, store| {
+        vk::AttachmentDescription::default()
+            .format(format)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .load_op(load)
+            .store_op(store)
+            .stencil_load_op(load)
+            .stencil_store_op(store)
+            .initial_layout(vk::ImageLayout::GENERAL)
+            .final_layout(vk::ImageLayout::GENERAL)
+    };
+    let color = shape.color.map(|load| attachment(COLOR_FORMAT, load, vk::AttachmentStoreOp::STORE));
+    let depth = shape.depth.map(|(load, store)| attachment(depth_format, load, store));
+    let attachments: Vec<_> = color.into_iter().chain(depth).collect();
+    let reference = |index: usize| vk::AttachmentReference::default().attachment(index as u32).layout(vk::ImageLayout::GENERAL);
+    let color_reference = color.map(|_| reference(0));
+    let depth_reference = depth.map(|_| reference(attachments.len() - 1));
+    let mut subpass = vk::SubpassDescription::default()
+        .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+        .color_attachments(color_reference.as_slice());
+    if let Some(depth_reference) = &depth_reference {
+        subpass = subpass.depth_stencil_attachment(depth_reference);
+    }
+    let subpasses = [subpass];
+    let info = vk::RenderPassCreateInfo::default().attachments(&attachments).subpasses(&subpasses);
+    // SAFETY: a create info that lives until the call returns
+    unsafe { device.create_render_pass(&info, None) }.map_err(vk_error("create a render pass"))
+}
+
+/// stamps the time the GPU is done with everything recorded so far, with Vulkan 1.3's
+/// command or, on a device without it, the first version's.
+///
+/// # Safety
+/// recording, into a query of the pool reset in this command buffer.
+unsafe fn write_timestamp(device: &ash::Device, vulkan13: bool, commands: vk::CommandBuffer, pool: vk::QueryPool, query: u32) {
+    // SAFETY: the caller's
+    unsafe {
+        if vulkan13 {
+            device.cmd_write_timestamp2(commands, vk::PipelineStageFlags2::ALL_COMMANDS, pool, query);
+        } else {
+            device.cmd_write_timestamp(commands, vk::PipelineStageFlags::ALL_COMMANDS, pool, query);
+        }
+    }
+}
+
+/// the state only Vulkan 1.3 has draws set, see FixedState.
+const VULKAN13_STATES: [vk::DynamicState; 7] = [
+    vk::DynamicState::DEPTH_TEST_ENABLE,
+    vk::DynamicState::DEPTH_WRITE_ENABLE,
+    vk::DynamicState::DEPTH_COMPARE_OP,
+    vk::DynamicState::STENCIL_TEST_ENABLE,
+    vk::DynamicState::STENCIL_OP,
+    vk::DynamicState::CULL_MODE,
+    vk::DynamicState::PRIMITIVE_TOPOLOGY,
+];
+
 /// a draw pipeline for a key, with its vertex and fragment shader modules,
-/// drawing depth in the depth format given.
+/// drawing into the target given.
 #[allow(clippy::too_many_arguments)]
 fn compile_pipeline(
     device: &ash::Device,
@@ -2328,7 +2657,7 @@ fn compile_pipeline(
     key: &PipelineKey,
     flags: vk::PipelineCreateFlags,
     dynamic: Dynamic,
-    depth_format: vk::Format,
+    target: Target,
 ) -> Result<vk::Pipeline, String> {
     crate::PIPELINES_COMPILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let entries: Vec<vk::SpecializationMapEntry> = (0..FRAGMENT_CONSTANTS as u32)
@@ -2367,7 +2696,9 @@ fn compile_pipeline(
             .vertex_attribute_descriptions(&attributes),
         _ => vk::PipelineVertexInputStateCreateInfo::default(),
     };
-    let assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+    // what a draw sets as it goes where it can is the pipeline's where it can't
+    let fixed = key.fixed.filter(|_| !dynamic.state);
+    let assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(fixed.map_or(vk::PrimitiveTopology::TRIANGLE_LIST, |fixed| fixed.topology));
     let viewport = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
     // depth comes from the fragment shader, what the CPU sends it has
     // been clipped already, what the GPU shades has z clipped to 0..w.
@@ -2376,12 +2707,24 @@ fn compile_pipeline(
     let rasterization = vk::PipelineRasterizationStateCreateInfo::default()
         .depth_clamp_enable(key.vertex == VertexStage::Placed)
         .polygon_mode(vk::PolygonMode::FILL)
-        .cull_mode(vk::CullModeFlags::NONE)
+        .cull_mode(fixed.map_or(vk::CullModeFlags::NONE, |fixed| fixed.cull))
         .front_face(vk::FrontFace::CLOCKWISE)
         .line_width(1.0);
     let multisample =
         vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
-    let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default();
+    let mut depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default();
+    if let Some(fixed) = fixed {
+        depth_stencil = depth_stencil.depth_test_enable(fixed.depth_test).depth_write_enable(fixed.depth_write).depth_compare_op(fixed.depth_compare);
+        if let Some((ops, compare)) = fixed.stencil {
+            // as record sets them, the masks and the reference still by the draw
+            let face = vk::StencilOpState::default()
+                .fail_op(stencil_op(ops))
+                .pass_op(stencil_op(ops >> 8))
+                .depth_fail_op(stencil_op(ops >> 4))
+                .compare_op(COMPARES[compare as usize]);
+            depth_stencil = depth_stencil.stencil_test_enable(true).front(face).back(face);
+        }
+    }
     let mut attachment = vk::PipelineColorBlendAttachmentState::default()
         .color_write_mask(vk::ColorComponentFlags::from_raw(key.mask));
     if let Some(config) = key.blend {
@@ -2415,6 +2758,9 @@ fn compile_pipeline(
         vk::DynamicState::CULL_MODE,
         vk::DynamicState::PRIMITIVE_TOPOLOGY,
     ];
+    if !dynamic.state {
+        dynamic_states.retain(|state| !VULKAN13_STATES.contains(state));
+    }
     if dynamic.blend {
         dynamic_states.extend([
             vk::DynamicState::COLOR_BLEND_ENABLE_EXT,
@@ -2427,7 +2773,7 @@ fn compile_pipeline(
     }
     let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
     let color_formats = [COLOR_FORMAT];
-    let depth_format = if key.depth { depth_format } else { vk::Format::UNDEFINED };
+    let depth_format = if key.depth { target.depth_format } else { vk::Format::UNDEFINED };
     let mut rendering = vk::PipelineRenderingCreateInfo::default()
         .color_attachment_formats(&color_formats)
         .depth_attachment_format(depth_format)
@@ -2443,8 +2789,11 @@ fn compile_pipeline(
         .depth_stencil_state(&depth_stencil)
         .color_blend_state(&blend)
         .dynamic_state(&dynamic)
-        .layout(layout)
-        .push_next(&mut rendering);
+        .layout(layout);
+    let info = match target.passes {
+        Some(passes) => info.render_pass(passes[usize::from(key.depth)]),
+        None => info.push_next(&mut rendering),
+    };
     // SAFETY: every state the create info points at lives until it
     // returns
     unsafe { device.create_graphics_pipelines(cache, &[info], None) }
@@ -2462,6 +2811,12 @@ pub struct Hardware {
     push: ash::khr::push_descriptor::Device,
     /// whether descriptors are pushed or written into sets, see pushes_descriptors.
     pushes: bool,
+    /// whether the device is drawn on with Vulkan 1.3, see has_vulkan13.
+    vulkan13: bool,
+    /// whether a pipeline can be asked for only when the cache has it, see cached.
+    cache_control: bool,
+    /// what a device without Vulkan 1.3 begins its renderings with.
+    passes: Option<Passes>,
     /// the batch's descriptor sets where they are not pushed.
     sets: SetPools,
     /// why a draw could not get its descriptor set, its batch then failing to submit: the
@@ -2712,6 +3067,7 @@ impl Hardware {
         let kept_pipelines: Option<Arc<std::path::Path>> = kept_pipelines.filter(|_| !fresh).map(Into::into);
         let (instance, device, physical, family) = (shared.instance.clone(), shared.device.clone(), shared.physical, shared.family);
         let (logic_ops, statistics, dynamic) = (shared.logic_ops, shared.statistics, shared.dynamic);
+        let (vulkan13, cache_control) = (shared.vulkan13, shared.cache_control);
         // SAFETY: the physical device came from this instance
         let properties = unsafe { instance.get_physical_device_properties(physical) };
         let name = properties.device_name_as_c_str().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -2757,7 +3113,7 @@ impl Hardware {
                         .binding(binding)
                         .descriptor_type(match binding {
                             0..=2 => vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                            3 => vk::DescriptorType::UNIFORM_BUFFER,
+                            3 | 6 => vk::DescriptorType::UNIFORM_BUFFER,
                             _ => vk::DescriptorType::STORAGE_BUFFER,
                         })
                         .descriptor_count(1)
@@ -2823,7 +3179,9 @@ impl Hardware {
                 None => (None, true),
             };
             let saving = kept_pipelines.clone().filter(|_| saves_pipelines);
-            let compiler = Compiler::start(device.clone(), pipeline_cache, saving, layout, [fragment_shader, depth_fragment_shader], dynamic, depth_format);
+            let passes = if vulkan13 { None } else { Some(Passes::new(device.clone(), depth_format)?) };
+            let target = Target { depth_format, passes: passes.as_ref().map(|passes| passes.compatible) };
+            let compiler = Compiler::start(device.clone(), pipeline_cache, saving, layout, [fragment_shader, depth_fragment_shader], dynamic, target);
             let blend_state = dynamic.blend.then(|| ash::ext::extended_dynamic_state3::Device::new(&instance, &device));
             let logic_op_state = dynamic.logic_op.then(|| ash::ext::extended_dynamic_state2::Device::new(&instance, &device));
             let mut hardware = Hardware {
@@ -2837,6 +3195,9 @@ impl Hardware {
                 device,
                 push,
                 pushes,
+                vulkan13,
+                cache_control,
+                passes,
                 unbound: None,
                 queue,
                 memory_types,
@@ -3331,7 +3692,7 @@ impl Hardware {
                 .image(image)
                 .subresource_range(range)];
             debug_assert!(self.rendering.is_none(), "an image made inside a rendering, where its layout barrier is not allowed");
-            self.device.cmd_pipeline_barrier2(self.commands, &vk::DependencyInfo::default().image_memory_barriers(&barrier));
+            barriers(&self.device, self.vulkan13, self.commands, &[], &barrier);
             Ok(Image { image, memory, view, aspect_views, pooled, usage })
         }
     }
@@ -3339,6 +3700,9 @@ impl Hardware {
     fn destroy_image(&self, image: &Image) {
         // SAFETY: only called once the GPU is done with the image
         unsafe {
+            if let Some(passes) = &self.passes {
+                passes.forget(image.view);
+            }
             self.device.destroy_image_view(image.view, None);
             for &view in image.aspect_views.iter().flatten() {
                 self.device.destroy_image_view(view, None);
@@ -3396,7 +3760,7 @@ impl Hardware {
         // SAFETY: recording, outside rendering
         unsafe {
             self.device.cmd_reset_query_pool(commands, pool, 0, TIMESTAMPS);
-            self.device.cmd_write_timestamp2(commands, vk::PipelineStageFlags2::ALL_COMMANDS, pool, 0);
+            write_timestamp(&self.device, self.vulkan13, commands, pool, 0);
         }
         if let Some(statistics) = &mut timing.statistics {
             let pool = match statistics.get(&commands) {
@@ -3438,7 +3802,7 @@ impl Hardware {
         if let Some((pool, marks)) = timing.pools.get_mut(&commands) {
             if (marks.len() as u32) + 1 < TIMESTAMPS {
                 // SAFETY: recording, the query was reset when the batch began
-                unsafe { self.device.cmd_write_timestamp2(commands, vk::PipelineStageFlags2::ALL_COMMANDS, *pool, marks.len() as u32 + 1) };
+                unsafe { write_timestamp(&self.device, self.vulkan13, commands, *pool, marks.len() as u32 + 1) };
                 marks.push(timing.current);
                 timing.targets.entry(commands).or_default().push(timing.current_target);
             }
@@ -3645,9 +4009,54 @@ impl Hardware {
         let work = self.timing.as_ref().map(|timing| timing.current);
         self.mark(Work::Barrier, false);
         // SAFETY: recording is on whenever this is called
-        unsafe { self.device.cmd_pipeline_barrier2(self.commands, &vk::DependencyInfo::default().memory_barriers(&barrier)) };
+        unsafe { barriers(&self.device, self.vulkan13, self.commands, &barrier, &[]) };
         if let Some(work) = work {
             self.mark(work, false);
+        }
+    }
+
+    /// begins a rendering into images in the general layout: Vulkan 1.3's dynamic
+    /// rendering, or on a device without it a render pass, see Passes. one that can't
+    /// begin there fails the batch when it is submitted, as a draw without its descriptors does.
+    ///
+    /// # Safety
+    /// recording, outside rendering, the area inside every image.
+    unsafe fn begin_pass(&mut self, area: vk::Rect2D, color: Option<Attachment>, depth: Option<Attachment>) {
+        if let Some(passes) = &mut self.passes {
+            // SAFETY: the caller's
+            if let Err(error) = unsafe { passes.begin(self.commands, area, color, depth) } {
+                self.unbound.get_or_insert(error);
+            }
+            return;
+        }
+        let info = |attachment: &Attachment| {
+            vk::RenderingAttachmentInfo::default()
+                .image_view(attachment.view)
+                .image_layout(vk::ImageLayout::GENERAL)
+                .load_op(if attachment.clear.is_some() { vk::AttachmentLoadOp::CLEAR } else { vk::AttachmentLoadOp::LOAD })
+                .clear_value(attachment.clear.unwrap_or_default())
+                .store_op(attachment.store)
+        };
+        let (color, depth) = (color.as_ref().map(info), depth.as_ref().map(info));
+        let mut rendering = vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(color.as_slice());
+        if let Some(depth) = &depth {
+            rendering = rendering.depth_attachment(depth).stencil_attachment(depth);
+        }
+        // SAFETY: the caller's
+        unsafe { self.device.cmd_begin_rendering(self.commands, &rendering) };
+    }
+
+    /// ends what begin_pass began.
+    ///
+    /// # Safety
+    /// recording, inside the rendering begin_pass began.
+    unsafe fn end_pass(&mut self) {
+        // SAFETY: the caller's
+        unsafe {
+            match &mut self.passes {
+                Some(passes) => passes.end(self.commands),
+                None => self.device.cmd_end_rendering(self.commands),
+            }
         }
     }
 
@@ -3657,7 +4066,7 @@ impl Hardware {
         let deferred = self.timing.as_mut().and_then(|timing| timing.deferred.take());
         if self.rendering.take().is_some() {
             // SAFETY: rendering was begun in this command buffer
-            unsafe { self.device.cmd_end_rendering(self.commands) };
+            unsafe { self.end_pass() };
         }
         if !self.twin_draws.is_empty() {
             self.draw_twins();
@@ -3681,7 +4090,7 @@ impl Hardware {
             if into != Some(buffers) {
                 if into.take().is_some() {
                     // SAFETY: begun below in this command buffer
-                    unsafe { self.device.cmd_end_rendering(self.commands) };
+                    unsafe { self.end_pass() };
                     self.unfenced = true;
                     self.barrier();
                 }
@@ -3703,7 +4112,7 @@ impl Hardware {
         }
         if into.is_some() {
             // SAFETY: begun above in this command buffer
-            unsafe { self.device.cmd_end_rendering(self.commands) };
+            unsafe { self.end_pass() };
         }
         self.unfenced = true;
         self.twin_draws = draws;
@@ -3791,17 +4200,12 @@ impl Hardware {
         let (width, height, kind) = (surface.width, surface.height, surface.kind);
         let scale = self.scale;
         self.renderings += 1;
-        let attachment = [vk::RenderingAttachmentInfo::default()
-            .image_view(view)
-            .image_layout(vk::ImageLayout::GENERAL)
-            .load_op(vk::AttachmentLoadOp::LOAD)
-            .store_op(vk::AttachmentStoreOp::STORE)];
+        let attachment = Some(Attachment { view, clear: None, store: vk::AttachmentStoreOp::STORE });
         let area = vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: width * scale, height: height * scale } };
-        let info = vk::RenderingInfo::default().render_area(area).layer_count(1);
         let value = PendingClear::new(kind, pixel).value();
-        let (info, aspect) = match kind {
-            Kind::Color(_) => (info.color_attachments(&attachment), vk::ImageAspectFlags::COLOR),
-            Kind::Depth(_) => (info.depth_attachment(&attachment[0]).stencil_attachment(&attachment[0]), vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL),
+        let (color, depth, aspect) = match kind {
+            Kind::Color(_) => (attachment, None, vk::ImageAspectFlags::COLOR),
+            Kind::Depth(_) => (None, attachment, vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL),
         };
         let clear = vk::ClearAttachment::default().aspect_mask(aspect).color_attachment(0).clear_value(value);
         // rows of memory run down from the window's top, which is the
@@ -3821,9 +4225,9 @@ impl Hardware {
         // layout made to be rendered into, the rectangle inside it
         unsafe {
             self.unfenced = true;
-            self.device.cmd_begin_rendering(self.commands, &info);
+            self.begin_pass(area, color, depth);
             self.device.cmd_clear_attachments(self.commands, &[clear], &rect);
-            self.device.cmd_end_rendering(self.commands);
+            self.end_pass();
         }
     }
 
@@ -4928,6 +5332,11 @@ impl Hardware {
         Ok(offset)
     }
 
+    /// what draw pipelines are made to draw into.
+    fn target(&self) -> Target {
+        Target { depth_format: self.depth_format, passes: self.passes.as_ref().map(|passes| passes.compatible) }
+    }
+
     fn pipeline(&mut self, key: PipelineKey) -> Result<vk::Pipeline, String> {
         if let Some(&pipeline) = self.pipelines.get(&key) {
             return Ok(pipeline);
@@ -4942,7 +5351,7 @@ impl Hardware {
             &key,
             vk::PipelineCreateFlags::empty(),
             self.dynamic,
-            self.depth_format,
+            self.target(),
         )?;
         log::debug!(
             target: "zakuro_gpu::pipelines",
@@ -4958,10 +5367,14 @@ impl Hardware {
     /// the pipeline for a key when the cache on disk has it, made without
     /// compiling anything.
     fn cached(&mut self, key: PipelineKey) -> Option<vk::Pipeline> {
+        if !self.cache_control {
+            // the device can't be asked without compiling what the cache lacks
+            return None;
+        }
         let modules = [self.vertex_module(key.vertex), fragment_module(self.fragment_modules(), &key)];
         let started = std::time::Instant::now();
         let flags = vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED;
-        let pipeline = match compile_pipeline(&self.device, self.pipeline_cache, self.layout, modules, &key, flags, self.dynamic, self.depth_format) {
+        let pipeline = match compile_pipeline(&self.device, self.pipeline_cache, self.layout, modules, &key, flags, self.dynamic, self.target()) {
             Ok(pipeline) => pipeline,
             Err(error) => {
                 // expected on a cache miss (VK_PIPELINE_COMPILE_REQUIRED); some drivers log it as a failure
@@ -5488,7 +5901,7 @@ impl Hardware {
                 None => return,
             },
         };
-        let made = work(job, &self.device, self.pipeline_cache, self.layout, self.fragment_modules(), self.dynamic, self.depth_format);
+        let made = work(job, &self.device, self.pipeline_cache, self.layout, self.fragment_modules(), self.dynamic, self.target());
         self.take(made);
     }
 
@@ -5663,7 +6076,7 @@ impl Hardware {
         words.extend([x, y, width, height].map(f32::to_bits));
         words.extend_from_slice(attributes.as_flattened());
         words.extend(defaults.as_flattened().iter().map(|value| value.to_bits()));
-        let uniforms = self.stage_block(&mut block, SHADING_SIZE, self.storage_alignment);
+        let uniforms = self.stage_block(&mut block, SHADING_SIZE, self.uniform_alignment);
         self.shading = block;
         let uniforms = uniforms?;
 
@@ -6101,6 +6514,30 @@ impl Hardware {
         // interpreter, has the program staged and bound all the same. what
         // is dynamic is set below rather than held by the pipeline
         let dynamic = self.dynamic;
+        // a buffer upside down has the window's rows run from its top, a
+        // viewport of negative height turning clip space over, and the
+        // triangles that turns over cull as they would the right way up.
+        // the CPU placed its vertices that way already
+        let flip = super::upside_down(draw.registers) && matches!(draw.geometry, Geometry::Shaded(_));
+        let cull = match draw.geometry {
+            Geometry::Shaded(shading) if shading.cull == 1 && !flip => vk::CullModeFlags::FRONT,
+            Geometry::Shaded(shading) if shading.cull != 0 && !flip => vk::CullModeFlags::BACK,
+            Geometry::Shaded(shading) if shading.cull == 1 => vk::CullModeFlags::BACK,
+            Geometry::Shaded(shading) if shading.cull != 0 => vk::CullModeFlags::FRONT,
+            _ => vk::CullModeFlags::NONE,
+        };
+        let experiment = crate::EXPERIMENT.load(std::sync::atomic::Ordering::Relaxed);
+        let fixed = FixedState {
+            cull,
+            topology,
+            // with the test off the PICA still writes depth, which Vulkan
+            // only does while testing
+            depth_test: depth.is_some() && (depth_test || depth_write),
+            depth_compare: if depth_test { COMPARES[((mask >> 4) & 7) as usize] } else { vk::CompareOp::ALWAYS },
+            // experiment 64: alpha-tested draws keep their depth test but write no depth
+            depth_write: depth.is_some() && depth_write && !(experiment & 64 != 0 && r[REG_ALPHA_TEST] & 1 != 0),
+            stencil: stencil_test.then_some((r[REG_STENCIL_OP] & FixedState::STENCIL_OPS, (stencil_compare >> 4) & 7)),
+        };
         let key = PipelineKey {
             blend: blend.filter(|_| !dynamic.blend),
             logic_op: logic_op.filter(|_| !dynamic.logic_op),
@@ -6108,6 +6545,7 @@ impl Hardware {
             depth: depth.is_some(),
             vertex,
             fragment,
+            fixed: (!dynamic.state).then_some(fixed),
         };
         let pipeline = self.pipeline_for(key, translating)?;
 
@@ -6154,11 +6592,6 @@ impl Hardware {
             }
         }
 
-        // a buffer upside down has the window's rows run from its top, a
-        // viewport of negative height turning clip space over, and the
-        // triangles that turns over cull as they would the right way up.
-        // the CPU placed its vertices that way already
-        let flip = super::upside_down(draw.registers) && matches!(draw.geometry, Geometry::Shaded(_));
         // where the PICA's viewport puts clip space, for what the GPU
         // shades, the whole target for what the CPU placed on it
         let (x, y, viewport_width, viewport_height) = match draw.geometry {
@@ -6170,15 +6603,7 @@ impl Hardware {
             Geometry::Placed { .. } => (0.0, 0.0, width, height),
         };
         let y = y + raise as f32;
-        let cull = match draw.geometry {
-            Geometry::Shaded(shading) if shading.cull == 1 && !flip => vk::CullModeFlags::FRONT,
-            Geometry::Shaded(shading) if shading.cull != 0 && !flip => vk::CullModeFlags::BACK,
-            Geometry::Shaded(shading) if shading.cull == 1 => vk::CullModeFlags::BACK,
-            Geometry::Shaded(shading) if shading.cull != 0 => vk::CullModeFlags::FRONT,
-            _ => vk::CullModeFlags::NONE,
-        };
         let scale = self.surface_scale(color);
-        let experiment = crate::EXPERIMENT.load(std::sync::atomic::Ordering::Relaxed);
         let skip = experiment != 0
             && ((experiment & 1 != 0 && r[REG_ALPHA_TEST] & 1 != 0)
                 || (experiment & 4 != 0 && r[REG_COLOR_OPERATION] & 0x100 != 0)
@@ -6238,12 +6663,9 @@ impl Hardware {
                 },
             },
             cull,
-            // with the test off the PICA still writes depth, which Vulkan
-            // only does while testing
-            depth_test: depth.is_some() && (depth_test || depth_write),
-            depth_compare: if depth_test { COMPARES[((mask >> 4) & 7) as usize] } else { vk::CompareOp::ALWAYS },
-            // experiment 64: alpha-tested draws keep their depth test but write no depth
-            depth_write: depth.is_some() && depth_write && !(experiment & 64 != 0 && r[REG_ALPHA_TEST] & 1 != 0),
+            depth_test: fixed.depth_test,
+            depth_compare: fixed.depth_compare,
+            depth_write: fixed.depth_write,
             stencil_test,
             stencil: (stencil_compare, r[REG_STENCIL_OP]),
             writable,
@@ -6320,6 +6742,7 @@ impl Hardware {
                 (0..=2, _) => write.descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&image_infos[binding]),
                 (3, _) => write.descriptor_type(vk::DescriptorType::UNIFORM_BUFFER).buffer_info(&uniform_info),
                 (4, _) => write.descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&tables_info),
+                (6, Some(infos)) => write.descriptor_type(vk::DescriptorType::UNIFORM_BUFFER).buffer_info(&infos[1]),
                 (_, Some(infos)) => write.descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&infos[binding - 5]),
                 (_, None) => unreachable!("bound only for a draw the GPU shades"),
             };
@@ -6329,7 +6752,8 @@ impl Hardware {
         let commands = self.commands;
         let face = vk::StencilFaceFlags::FRONT_AND_BACK;
         let (test, op) = r.stencil;
-        let stencil_op = |raw: u32| vk::StencilOp::from_raw((raw & 7) as i32);
+        // what a pipeline holds on a device without Vulkan 1.3, see FixedState
+        let sets_state = self.dynamic.state;
         let v = r.viewport;
         let (offset, extent) = (r.scissor.offset, r.scissor.extent);
         let set = Set {
@@ -6357,34 +6781,36 @@ impl Hardware {
             if last.viewport != set.viewport {
                 device.cmd_set_viewport(commands, 0, &[r.viewport]);
             }
-            if last.cull != set.cull {
+            if sets_state && last.cull != set.cull {
                 device.cmd_set_cull_mode(commands, r.cull);
             }
-            if last.topology != set.topology {
+            if sets_state && last.topology != set.topology {
                 device.cmd_set_primitive_topology(commands, r.topology);
             }
             if last.scissor != set.scissor {
                 device.cmd_set_scissor(commands, 0, &[r.scissor]);
             }
-            if last.depth_test != set.depth_test {
+            if sets_state && last.depth_test != set.depth_test {
                 device.cmd_set_depth_test_enable(commands, r.depth_test);
             }
-            if last.depth_compare != set.depth_compare {
+            if sets_state && last.depth_compare != set.depth_compare {
                 device.cmd_set_depth_compare_op(commands, r.depth_compare);
             }
-            if last.depth_write != set.depth_write {
+            if sets_state && last.depth_write != set.depth_write {
                 device.cmd_set_depth_write_enable(commands, r.depth_write);
             }
             if last.stencil != set.stencil {
-                device.cmd_set_stencil_test_enable(commands, r.stencil_test);
-                device.cmd_set_stencil_op(
-                    commands,
-                    face,
-                    stencil_op(op),
-                    stencil_op(op >> 8),
-                    stencil_op(op >> 4),
-                    COMPARES[((test >> 4) & 7) as usize],
-                );
+                if sets_state {
+                    device.cmd_set_stencil_test_enable(commands, r.stencil_test);
+                    device.cmd_set_stencil_op(
+                        commands,
+                        face,
+                        stencil_op(op),
+                        stencil_op(op >> 8),
+                        stencil_op(op >> 4),
+                        COMPARES[((test >> 4) & 7) as usize],
+                    );
+                }
                 device.cmd_set_stencil_compare_mask(commands, face, (test >> 24) & 0xFF);
                 device.cmd_set_stencil_write_mask(commands, face, if r.writable { (test >> 8) & 0xFF } else { 0 });
                 device.cmd_set_stencil_reference(commands, face, (test >> 16) & 0xFF);
@@ -6548,28 +6974,18 @@ impl Hardware {
         };
         let color_clear = self.attachment_clear(color_view, area.extent);
         let depth_clear = depth_view.and_then(|view| self.attachment_clear(view, area.extent));
-        let attachment = |view: vk::ImageView, clear: Option<PendingClear>| {
-            vk::RenderingAttachmentInfo::default()
-                .image_view(view)
-                .image_layout(vk::ImageLayout::GENERAL)
-                .load_op(if clear.is_some() { vk::AttachmentLoadOp::CLEAR } else { vk::AttachmentLoadOp::LOAD })
-                .clear_value(clear.map_or_else(vk::ClearValue::default, PendingClear::value))
-                .store_op(vk::AttachmentStoreOp::STORE)
-        };
-        let colors = [attachment(color_view, color_clear)];
         let drop_depth = crate::EXPERIMENT.load(std::sync::atomic::Ordering::Relaxed) & 2 != 0;
-        let depth_attachment = depth_view.map(|view| {
-            let info = attachment(view, depth_clear);
-            if drop_depth { info.store_op(vk::AttachmentStoreOp::DONT_CARE) } else { info }
+        let store = vk::AttachmentStoreOp::STORE;
+        let color = Attachment { view: color_view, clear: color_clear.map(PendingClear::value), store };
+        let depth = depth_view.map(|view| Attachment {
+            view,
+            clear: depth_clear.map(PendingClear::value),
+            store: if drop_depth { vk::AttachmentStoreOp::DONT_CARE } else { store },
         });
-        let mut info = vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&colors);
-        if let Some(depth_attachment) = &depth_attachment {
-            info = info.depth_attachment(depth_attachment).stencil_attachment(depth_attachment);
-        }
         // SAFETY: recording, outside rendering, with images in the general
         // layout
         self.unfenced = true;
-        unsafe { self.device.cmd_begin_rendering(self.commands, &info) };
+        unsafe { self.begin_pass(area, Some(color), depth) };
     }
 
     /// runs what the batch recorded and writes everything it drew back to
@@ -7231,9 +7647,13 @@ impl Hardware {
             return Ok(false);
         }
         self.begin()?;
+        let across = if output_skip == 0 { width } else { sw };
         let target = loop {
             let source_again = self.surface_rows(memory, sa, (sw, sh), kind, true, Some((y, y + height)), false, false)?;
-            let target = self.surface(memory, output, (if output_skip == 0 { width } else { sw }, height), kind, true)?;
+            // into a taller buffer at the output, as a draw goes: a second surface over its
+            // first rows would leave what samples the buffer with the rows from before
+            let down = self.taller(output, kind, across, height);
+            let target = self.surface(memory, output, (across, down), kind, true)?;
             if source_again != source || target == source {
                 return Ok(false);
             }
@@ -7246,7 +7666,7 @@ impl Hardware {
             return Ok(false);
         }
         self.copy_rect(source, (x, y), target, (0, 0), (width, height));
-        self.surfaces[target].changed();
+        self.surfaces[target].drew((0, height));
         self.surfaces[target].guard_writes(memory);
         self.overdrawn(target, (0, height), Some(source));
         self.capture(target)?;
@@ -7673,9 +8093,7 @@ impl Hardware {
             x: 0.0, y: rect.offset.y as f32, width: size.0 as f32, height: size.1 as f32,
             min_depth: 0.0, max_depth: 1.0,
         };
-        let attachments = [vk::RenderingAttachmentInfo::default().image_view(target)
-            .image_layout(vk::ImageLayout::GENERAL).load_op(vk::AttachmentLoadOp::LOAD).store_op(vk::AttachmentStoreOp::STORE)];
-        let rendering = vk::RenderingInfo::default().render_area(rect).layer_count(1).color_attachments(&attachments);
+        let attachment = Attachment { view: target, clear: None, store: vk::AttachmentStoreOp::STORE };
         let infos = [vk::DescriptorImageInfo::default().sampler(sampler).image_view(source).image_layout(vk::ImageLayout::GENERAL)];
         let writes = [vk::WriteDescriptorSet::default().dst_binding(0).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&infos)];
         let mut bytes = [0u8; TRANSFER_CONSTANTS * 4];
@@ -7687,13 +8105,13 @@ impl Hardware {
         // SAFETY: recording with distinct sampled/color-attachment images in GENERAL,
         // and a render area restricted to the target rows covered by the transfer.
         unsafe {
-            self.device.cmd_begin_rendering(self.commands, &rendering);
+            self.begin_pass(rect, Some(attachment), None);
             self.device.cmd_bind_pipeline(self.commands, vk::PipelineBindPoint::GRAPHICS, pipeline);
             self.device.cmd_push_constants(self.commands, layout, vk::ShaderStageFlags::FRAGMENT, 0, &bytes);
             self.device.cmd_set_viewport(self.commands, 0, &[viewport]);
             self.device.cmd_set_scissor(self.commands, 0, &[rect]);
             self.device.cmd_draw(self.commands, 3, 1, 0, 0);
-            self.device.cmd_end_rendering(self.commands);
+            self.end_pass();
         }
         self.unfenced = true;
         self.renderings += 1;
@@ -8097,7 +8515,7 @@ impl Hardware {
         unsafe {
             self.unfenced = true;
             self.device.cmd_copy_image_to_buffer(self.commands, source, vk::ImageLayout::GENERAL, capture.buffer.buffer, &region);
-            self.device.cmd_pipeline_barrier2(self.commands, &vk::DependencyInfo::default().memory_barriers(&to_host));
+            barriers(&self.device, self.vulkan13, self.commands, &to_host, &[]);
         }
         capture.batch = batch;
         capture.current = true;
@@ -8154,7 +8572,7 @@ impl Hardware {
             self.device.cmd_push_constants(self.commands, layout, vk::ShaderStageFlags::COMPUTE, 0, &constants);
             self.unfenced = true;
             self.device.cmd_dispatch(self.commands, width.div_ceil(8), height.div_ceil(8), 1);
-            self.device.cmd_pipeline_barrier2(self.commands, &vk::DependencyInfo::default().memory_barriers(&to_host));
+            barriers(&self.device, self.vulkan13, self.commands, &to_host, &[]);
         }
         let Some(screen) = self.surfaces[index].screen.as_mut() else { unreachable!("made above") };
         screen.batch = batch;
@@ -8381,7 +8799,7 @@ impl Hardware {
         // SAFETY: recording, outside rendering, into a buffer the image fits
         unsafe {
             self.device.cmd_copy_image_to_buffer(self.commands, image, vk::ImageLayout::GENERAL, buffer.buffer, &[region]);
-            self.device.cmd_pipeline_barrier2(self.commands, &vk::DependencyInfo::default().memory_barriers(&to_host));
+            barriers(&self.device, self.vulkan13, self.commands, &to_host, &[]);
         }
         self.submit()?;
         self.wait()?;
@@ -8654,7 +9072,11 @@ impl Hardware {
                 let info = vk::GraphicsPipelineCreateInfo::default().stages(&stages).vertex_input_state(&input)
                     .input_assembly_state(&assembly).viewport_state(&viewport).rasterization_state(&raster)
                     .multisample_state(&samples).color_blend_state(&blend).dynamic_state(&dynamic)
-                    .layout(layout).push_next(&mut rendering);
+                    .layout(layout);
+                let info = match &self.passes {
+                    Some(passes) => info.render_pass(passes.compatible[0]),
+                    None => info.push_next(&mut rendering),
+                };
                 self.device.create_graphics_pipelines(self.pipeline_cache, &[info], None).map(|pipelines| pipelines[0])
                     .map_err(|(pipelines, error)| {
                         for pipeline in pipelines { self.device.destroy_pipeline(pipeline, None); }
@@ -9240,7 +9662,7 @@ impl Hardware {
             .dst_stage_mask(vk::PipelineStageFlags2::HOST)
             .dst_access_mask(vk::AccessFlags2::HOST_READ)];
         // SAFETY: recording
-        unsafe { self.device.cmd_pipeline_barrier2(self.commands, &vk::DependencyInfo::default().memory_barriers(&to_host)) };
+        unsafe { barriers(&self.device, self.vulkan13, self.commands, &to_host, &[]) };
 
         self.submit()?;
         self.wait()?;
@@ -9476,6 +9898,9 @@ impl Drop for Hardware {
             for &module in self.modules.values() {
                 self.device.destroy_shader_module(module, None);
             }
+            if let Some(passes) = &self.passes {
+                passes.destroy();
+            }
             self.device.destroy_pipeline_layout(self.layout, None);
             self.device.destroy_descriptor_set_layout(self.set_layout, None);
             self.device.destroy_fence(self.fence, None);
@@ -9588,21 +10013,50 @@ fn d24_from_float(depth: f32) -> u32 {
     (depth as f64 * 16_777_215.0 + 0.5).floor().clamp(0.0, 16_777_215.0) as u32
 }
 
-/// whether the renderer can draw on a GPU, Vulkan 1.3, depth clamping and a
-/// depth format, see depth_format. Push descriptors are not needed: where the
-/// GPU lacks them (Arm's Mali) descriptors are written into sets, see pushes_descriptors.
-fn renders_on(instance: &ash::Instance, device: vk::PhysicalDevice) -> bool {
+/// whether the renderer can draw on a GPU, Vulkan 1.1, depth clamping and a
+/// depth format, see depth_format, or what the GPU lacks, for the log of a bug report.
+/// What Vulkan 1.3 adds it uses where the GPU has it, see has_vulkan13.
+/// Push descriptors are not needed: where the GPU lacks them (Arm's Mali) descriptors
+/// are written into sets, see pushes_descriptors.
+fn renders_on(instance: &ash::Instance, device: vk::PhysicalDevice) -> Result<(), String> {
     // SAFETY: queries on a GPU of the instance
     let (properties, features) =
         unsafe { (instance.get_physical_device_properties(device), instance.get_physical_device_features(device)) };
-    properties.api_version >= vk::API_VERSION_1_3 && features.depth_clamp == vk::TRUE && depth_format(instance, device).is_some()
+    let name = properties.device_name_as_c_str().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let api = properties.api_version;
+    if api < vk::API_VERSION_1_1 {
+        return Err(format!("{name} has Vulkan {}.{}.{}, not 1.1", vk::api_version_major(api), vk::api_version_minor(api), vk::api_version_patch(api)));
+    }
+    if features.depth_clamp != vk::TRUE {
+        return Err(format!("{name} has no depth clamping"));
+    }
+    if depth_format(instance, device).is_none() {
+        return Err(format!("{name} can't draw into a depth and stencil format"));
+    }
+    Ok(())
+}
+
+/// whether the GPU has a device extension.
+fn has_extension(instance: &ash::Instance, physical: vk::PhysicalDevice, name: &std::ffi::CStr) -> bool {
+    // SAFETY: a query on a GPU of the instance
+    let extensions = unsafe { instance.enumerate_device_extension_properties(physical) }.unwrap_or_default();
+    extensions.iter().any(|e| e.extension_name_as_c_str() == Ok(name))
 }
 
 /// whether the GPU has VK_KHR_push_descriptor, which render_device then enables.
 fn has_push_descriptor(instance: &ash::Instance, physical: vk::PhysicalDevice) -> bool {
+    has_extension(instance, physical, ash::khr::push_descriptor::NAME)
+}
+
+/// whether the renderer uses Vulkan 1.3 on a GPU: dynamic rendering, its barriers and the
+/// state draws set as they go. A GPU without it (Qualcomm's own driver for an Adreno 610
+/// stops at 1.1) is drawn on with render passes, the first version's barriers and that
+/// state in each pipeline, which costs more pipelines. ZAKURO_VULKAN_1_1 (debug.zakuro.vulkan_1_1
+/// on Android) draws that way on any GPU, to test it where there is no such device.
+fn has_vulkan13(instance: &ash::Instance, physical: vk::PhysicalDevice) -> bool {
     // SAFETY: a query on a GPU of the instance
-    let extensions = unsafe { instance.enumerate_device_extension_properties(physical) }.unwrap_or_default();
-    extensions.iter().any(|e| e.extension_name_as_c_str() == Ok(ash::khr::push_descriptor::NAME))
+    let api = unsafe { instance.get_physical_device_properties(physical) }.api_version;
+    api >= vk::API_VERSION_1_3 && std::env::var_os("ZAKURO_VULKAN_1_1").is_none()
 }
 
 /// the format a GPU draws depth buffers into, DEPTH_FORMAT, the console's
@@ -9629,7 +10083,11 @@ pub(crate) fn can_render(instance: &ash::Instance, device: vk::PhysicalDevice, f
     // SAFETY: as above
     let families = unsafe { instance.get_physical_device_queue_family_properties(device) };
     let both = vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE;
-    families.get(family as usize).is_some_and(|f| f.queue_flags.contains(both)) && renders_on(instance, device)
+    if !families.get(family as usize).is_some_and(|f| f.queue_flags.contains(both)) {
+        log::warn!("the hardware renderer can't draw on this GPU: its queue does no compute");
+        return false;
+    }
+    renders_on(instance, device).inspect_err(|lacks| log::warn!("the hardware renderer can't draw on this GPU: {lacks}")).is_ok()
 }
 
 /// a device the renderer draws with, on a GPU can_render or pick chose,
@@ -9653,7 +10111,16 @@ pub(crate) fn render_device(
     // SAFETY: the physical device came from this instance
     let supported = unsafe { instance.get_physical_device_features(physical) };
     let logic_ops = supported.logic_op == vk::TRUE;
-    let dynamic = dynamic_state(instance, physical, logic_ops);
+    let vulkan13 = has_vulkan13(instance, physical);
+    if !vulkan13 {
+        log::info!("drawing without Vulkan 1.3: render passes, and the depth, stencil and culling state in each pipeline");
+    }
+    let dynamic = dynamic_state(instance, physical, logic_ops, vulkan13);
+    // before 1.3 an extension, which Qualcomm's 1.1 driver has
+    let cache_control = vulkan13 || cache_control_extension(instance, physical);
+    if !vulkan13 && cache_control {
+        extensions.push(ash::ext::pipeline_creation_cache_control::NAME.as_ptr());
+    }
     if dynamic.blend {
         extensions.push(ash::ext::extended_dynamic_state3::NAME.as_ptr());
     }
@@ -9668,7 +10135,8 @@ pub(crate) fn render_device(
     let mut logic_op_state = vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT::default().extended_dynamic_state2_logic_op(true);
     // what the GPU shades counted along with its times
     let statistics = std::env::var_os("ZAKURO_GPU_TIMES").is_some() && supported.pipeline_statistics_query == vk::TRUE;
-    let frame_generation = crate::backend::renderer_options().is_some_and(|options| options.frame_generation);
+    // frame generation needs Vulkan 1.2's memory model, and a Turnip driver, which has 1.3
+    let frame_generation = vulkan13 && crate::backend::renderer_options().is_some_and(|options| options.frame_generation);
     // development switch: ZAKURO_ROBUST (debug.zakuro.robust on Android) makes reads past a bound buffer
     // range give zero rather than fault the GPU, to tell an out-of-range read from other device losses
     let robust = std::env::var_os("ZAKURO_ROBUST").is_some() && supported.robust_buffer_access == vk::TRUE;
@@ -9689,11 +10157,16 @@ pub(crate) fn render_device(
         .dynamic_rendering(true)
         .synchronization2(true)
         .pipeline_creation_cache_control(true);
+    let mut cache_control_feature = vk::PhysicalDevicePipelineCreationCacheControlFeatures::default().pipeline_creation_cache_control(true);
     let mut info = vk::DeviceCreateInfo::default()
         .queue_create_infos(&queues)
         .enabled_extension_names(&extensions)
-        .enabled_features(&features)
-        .push_next(&mut features13);
+        .enabled_features(&features);
+    if vulkan13 {
+        info = info.push_next(&mut features13);
+    } else if cache_control {
+        info = info.push_next(&mut cache_control_feature);
+    }
     if dynamic.blend {
         info = info.push_next(&mut blend_state);
     }
@@ -9708,14 +10181,27 @@ pub(crate) fn render_device(
     // SAFETY: a queue the device was made with
     let queue = unsafe { device.get_device_queue(family, 0) };
     let (_entry, instance) = (entry.clone(), instance.clone());
-    Ok(SharedDevice { _entry, instance, physical, family, device, queue, logic_ops, statistics, dynamic })
+    Ok(SharedDevice { _entry, instance, physical, family, device, queue, logic_ops, statistics, dynamic, vulkan13, cache_control })
 }
 
-/// which of the blend state the device lets draws set as they go, none
-/// with ZAKURO_STATIC_BLEND set, to compare the two.
-fn dynamic_state(instance: &ash::Instance, physical: vk::PhysicalDevice, logic_ops: bool) -> Dynamic {
-    if crate::backend::renderer_options().map_or_else(|| std::env::var_os("ZAKURO_STATIC_BLEND").is_some(), |options| options.static_blend) {
-        return Dynamic::default();
+/// whether a GPU without Vulkan 1.3 can still be asked for a pipeline only when the cache
+/// has it, see Hardware::cached.
+fn cache_control_extension(instance: &ash::Instance, physical: vk::PhysicalDevice) -> bool {
+    if !has_extension(instance, physical, ash::ext::pipeline_creation_cache_control::NAME) {
+        return false;
+    }
+    let mut supported = vk::PhysicalDevicePipelineCreationCacheControlFeatures::default();
+    let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut supported);
+    // SAFETY: a query on a GPU of the instance, into a chain that lives as long
+    unsafe { instance.get_physical_device_features2(physical, &mut features) };
+    supported.pipeline_creation_cache_control == vk::TRUE
+}
+
+/// which of the state the device lets draws set as they go, of the blend state none
+/// with ZAKURO_STATIC_BLEND set, to compare the two, or without Vulkan 1.3.
+fn dynamic_state(instance: &ash::Instance, physical: vk::PhysicalDevice, logic_ops: bool, vulkan13: bool) -> Dynamic {
+    if !vulkan13 || crate::backend::renderer_options().map_or_else(|| std::env::var_os("ZAKURO_STATIC_BLEND").is_some(), |options| options.static_blend) {
+        return Dynamic { state: vulkan13, ..Dynamic::default() };
     }
     // SAFETY: the physical device came from this instance
     let available = unsafe { instance.enumerate_device_extension_properties(physical) }.unwrap_or_default();
@@ -9743,7 +10229,7 @@ fn dynamic_state(instance: &ash::Instance, physical: vk::PhysicalDevice, logic_o
         && two
         && supported2.extended_dynamic_state2_logic_op == vk::TRUE
         && supported3.extended_dynamic_state3_logic_op_enable == vk::TRUE;
-    Dynamic { blend, logic_op }
+    Dynamic { blend, logic_op, state: true }
 }
 
 /// a device of the renderer's own, on the GPU pick chooses.
@@ -9771,12 +10257,14 @@ fn pick(instance: &ash::Instance) -> Result<(vk::PhysicalDevice, u32), String> {
     // SAFETY: queries on an instance we own
     let devices = unsafe { instance.enumerate_physical_devices() }.map_err(vk_error("list the GPUs"))?;
     let mut best: Option<(u32, vk::PhysicalDevice, u32)> = None;
+    let mut lacking = Vec::new();
     for device in devices {
         // SAFETY: as above
         let (properties, families) =
             unsafe { (instance.get_physical_device_properties(device), instance.get_physical_device_queue_family_properties(device)) };
         let Some(family) = families.iter().position(|f| f.queue_flags.contains(vk::QueueFlags::GRAPHICS)) else { continue };
-        if !renders_on(instance, device) {
+        if let Err(lacks) = renders_on(instance, device) {
+            lacking.push(lacks);
             continue;
         }
         let rank = match properties.device_type {
@@ -9789,7 +10277,7 @@ fn pick(instance: &ash::Instance) -> Result<(vk::PhysicalDevice, u32), String> {
         }
     }
     best.map(|(_, device, family)| (device, family))
-        .ok_or_else(|| "no GPU with Vulkan 1.3, depth clamping and a depth format".to_owned())
+        .ok_or_else(|| format!("no GPU the renderer can draw on: {}", if lacking.is_empty() { "none has a graphics queue".to_owned() } else { lacking.join("; ") }))
 }
 
 #[cfg(test)]
@@ -9984,14 +10472,14 @@ mod tests {
         let mut fragment = GENERIC;
         fragment[3] = 0xDEAD_BEEF;
         vec![
-            PipelineKey { blend: Some(0x1234_5678), logic_op: None, mask: 0xA, depth: true, vertex: VertexStage::Interpreted, fragment },
-            PipelineKey { blend: None, logic_op: Some(LogicOp::OrInverted), mask: 0xF, depth: false, vertex: VertexStage::Placed, fragment: GENERIC },
+            PipelineKey { blend: Some(0x1234_5678), logic_op: None, mask: 0xA, depth: true, vertex: VertexStage::Interpreted, fragment, fixed: None },
+            PipelineKey { blend: None, logic_op: Some(LogicOp::OrInverted), mask: 0xF, depth: false, vertex: VertexStage::Placed, fragment: GENERIC, fixed: None },
         ]
     }
 
     #[test]
     fn pipeline_keys_round_trip_and_bad_files_are_ignored() {
-        let dynamic = Dynamic { blend: true, logic_op: false };
+        let dynamic = Dynamic { blend: true, logic_op: false, state: true };
         let keys = sample_keys();
         let bytes = encode_keys(&keys, dynamic);
         assert_eq!(decode_keys(&bytes, dynamic), keys);
@@ -10012,6 +10500,38 @@ mod tests {
         assert!(read_keys(&path, dynamic).is_empty());
         let _ = std::fs::remove_file(&path);
         assert!(read_keys(&path, dynamic).is_empty(), "missing");
+    }
+
+    #[test]
+    fn pipeline_keys_of_a_device_without_vulkan_1_3_keep_their_fixed_state() {
+        let fixed = [
+            FixedState {
+                cull: vk::CullModeFlags::BACK,
+                topology: vk::PrimitiveTopology::TRIANGLE_FAN,
+                depth_test: true,
+                depth_compare: vk::CompareOp::GREATER_OR_EQUAL,
+                depth_write: true,
+                stencil: Some((0x352, 5)),
+            },
+            FixedState {
+                cull: vk::CullModeFlags::NONE,
+                topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+                depth_test: false,
+                depth_compare: vk::CompareOp::ALWAYS,
+                depth_write: false,
+                stencil: None,
+            },
+        ];
+        let keys: Vec<_> = sample_keys().into_iter().zip(fixed).map(|(key, fixed)| PipelineKey { fixed: Some(fixed), ..key }).collect();
+        let dynamic = Dynamic::default();
+        let bytes = encode_keys(&keys, dynamic);
+        assert_eq!(decode_keys(&bytes, dynamic), keys);
+        assert!(decode_keys(&bytes, Dynamic { state: true, ..dynamic }).is_empty(), "a file of a device with the state dynamic");
+        assert!(decode_keys(&bytes[..bytes.len() - 4], dynamic).is_empty(), "cut before the fixed state");
+        let mut bad = bytes.clone();
+        // a topology that is no triangles
+        bad[12 + KEY_BYTES] &= !0x3C;
+        assert!(decode_keys(&bad, dynamic).is_empty());
     }
 
     #[test]
@@ -10217,7 +10737,7 @@ mod tests {
             // whether the draw is lit
             fragment[26] &= 1;
             for vertex in [VertexStage::Placed, VertexStage::Interpreted] {
-                let key = PipelineKey { blend: None, logic_op: None, mask: 0xF, depth: random() & 1 != 0, vertex, fragment };
+                let key = PipelineKey { blend: None, logic_op: None, mask: 0xF, depth: random() & 1 != 0, vertex, fragment, fixed: None };
                 // as pipeline_for asks for it
                 assert!(made.contains(&PipelineKey { fragment: generic(&key.fragment), ..key }));
             }

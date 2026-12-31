@@ -900,6 +900,8 @@ impl VulkanPresenter {
             }
         }
         let made = self.framegen.as_mut()?;
+        // no new graph for this: it takes most of a second to build, and the game's pace changes with its scenes
+        made.per_tick = options.per_tick;
         match made.tick(gpu) {
             Ok(pictures) if !pictures.is_empty() => Some(pictures),
             Ok(_) => None,

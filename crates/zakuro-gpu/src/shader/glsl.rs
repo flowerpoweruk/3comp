@@ -1203,7 +1203,7 @@ fn executed(subroutines: &[u64], nodes: &[Node]) -> u64 {
 /// works it out, its fields folded in.
 fn taken(op: &Op) -> String {
     let instruction = op.instruction;
-    let set = format!("((bools & {}u) != 0u)", 1u32 << instruction.bool_index());
+    let set = format!("((meta.x & {}u) != 0u)", 1u32 << instruction.bool_index());
     match op.opcode {
         OpCode::Call | OpCode::Break => "true".to_owned(),
         OpCode::CallU | OpCode::IfU => set,
@@ -1271,13 +1271,11 @@ layout(location = 3) noperspective out float out_depth;
 layout(location = 4) out vec4 out_quaternion;
 layout(location = 5) out vec4 out_view;
 
-layout(std430, set = 0, binding = 6) readonly buffer Shading {
+layout(std140, set = 0, binding = 6) uniform Shading {
     vec4 floats[96];
     ivec4 integers[4];
-    uint bools;
-    uint entry;
-    uint pad[2];
-    uint semantics[24];
+    uvec4 meta;
+    uvec4 semantics[6];
     vec4 depth_map;
     vec4 viewport;
     uvec4 attributes[16];
@@ -1556,7 +1554,8 @@ mod tests {
         let check = CHECKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!("zakuro-translated-{}-{check}.spv", std::process::id()));
         std::fs::write(&path, words.iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
-        if let Ok(output) = std::process::Command::new("spirv-val").arg("--target-env").arg("vulkan1.3").arg(&path).output() {
+        // the oldest Vulkan the renderer draws with, see has_vulkan13
+        if let Ok(output) = std::process::Command::new("spirv-val").arg("--target-env").arg("vulkan1.1").arg(&path).output() {
             assert!(output.status.success(), "{}\n{glsl}", String::from_utf8_lossy(&output.stderr));
         }
         let _ = std::fs::remove_file(path);

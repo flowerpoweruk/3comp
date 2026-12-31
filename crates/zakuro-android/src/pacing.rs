@@ -1,5 +1,66 @@
 use std::time::{Duration, Instant};
 
+/// The console refreshes 60 times a second, and without frame generation the app presents each refresh once at most.
+pub(crate) const REFRESH_HZ: f32 = 60.0;
+
+/// How often the app presents, and so the rate it asks of the window's display.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Presents {
+    /// frame generation's pictures per game picture, 1 without it
+    pub multiplier: u32,
+    /// presents per 60 Hz refresh of the game
+    pub per_refresh: u32,
+}
+
+impl Presents {
+    /// `generation` is frame generation's chosen multiplier while it runs, `game_at_60` whether the game draws a new
+    /// picture every refresh (GamePace), `display_hz` the refresh rates the window's display offers (empty when
+    /// unknown). The game loop waits for the display on each present, so only whole presents per refresh keep the game
+    /// at speed: 120 Hz or 60 Hz, whatever else the display offers (90, 144). It takes 120 (or a multiple of it) to
+    /// show more than 60 pictures a second: 4× always does, 2× only for a 60 fps game, since 30 fps doubled fits in
+    /// 60. On a display without 120, 4× falls to 2×: both can only show the middle of the generated pictures.
+    pub(crate) fn chosen(generation: Option<u32>, game_at_60: bool, display_hz: &[f32]) -> Self {
+        let fast = 2.0 * REFRESH_HZ;
+        let has_fast = display_hz.iter().any(|&hz| (hz / fast).round() >= 1.0 && (hz - (hz / fast).round() * fast).abs() < 1.0);
+        match generation {
+            None => Presents { multiplier: 1, per_refresh: 1 },
+            Some(multiplier) if has_fast => Presents { multiplier, per_refresh: if multiplier > 2 || game_at_60 { 2 } else { 1 } },
+            Some(_) => Presents { multiplier: 2, per_refresh: 1 },
+        }
+    }
+
+    /// the rate asked of the window.
+    pub(crate) fn rate_hz(self) -> f32 {
+        self.per_refresh as f32 * REFRESH_HZ
+    }
+}
+
+/// Whether the game draws a new picture every 60 Hz refresh (60 fps) or every other one (30), judged over a second at
+/// a time so that the display's rate doesn't follow each late picture. A screen it draws nothing on counts as 30.
+#[derive(Default)]
+pub(crate) struct GamePace {
+    refreshes: u32,
+    pictures: u32,
+    pub at_60: bool,
+}
+
+impl GamePace {
+    const WINDOW: u32 = 60;
+    /// pictures in a window from which the game counts as 60 fps, and up to which as 30; in between it stays as it was
+    const AT_60: u32 = 48;
+    const AT_30: u32 = 36;
+
+    /// Takes the pictures the game handed over in one refresh.
+    pub(crate) fn refresh(&mut self, new_pictures: u64) {
+        self.refreshes += 1;
+        self.pictures += u32::from(new_pictures > 0);
+        if self.refreshes == Self::WINDOW {
+            self.at_60 = self.pictures >= Self::AT_60 || (self.at_60 && self.pictures > Self::AT_30);
+            (self.refreshes, self.pictures) = (0, 0);
+        }
+    }
+}
+
 /// Guest cycles measure game-clock progress even when presentation skips or repeats pictures.
 pub(crate) fn emulation_rates(cycles: u64, elapsed: Duration) -> (f64, f64) {
     if elapsed.is_zero() { return (0.0, 0.0); }
@@ -20,11 +81,15 @@ pub(crate) fn outruns_60(frames: u32, elapsed: Duration) -> bool {
     frames as f64 > 60.5 * elapsed.as_secs_f64()
 }
 
-/// whether frame generation's two presents per frame run into a panel held at 60 Hz: the loop then
-/// runs at half speed, game included, with nothing else wrong. a GPU that can't keep up lands elsewhere.
-pub(crate) fn held_at_60(frames: u32, elapsed: Duration) -> bool {
+/// whether frame generation's two presents per refresh run into a panel held below 120 Hz (by the Android
+/// display settings): the loop then runs at half the panel's rate, game included, with nothing else wrong.
+/// `mode_hz` is the display's current mode. 30 loops a second count as held at 60 Hz whatever it says, since
+/// Android can hold an app below its display's mode. Other rates count only in that mode: a GPU that can't
+/// keep up gets near 45 loops a second (90 Hz) too.
+pub(crate) fn held_below_120(frames: u32, elapsed: Duration, mode_hz: f32) -> bool {
     let fps = frames as f64 / elapsed.as_secs_f64();
-    (29.0..31.0).contains(&fps)
+    let half_of = |hz: f32| (fps - f64::from(hz) / 2.0).abs() < 1.0;
+    half_of(REFRESH_HZ) || (mode_hz < 2.0 * REFRESH_HZ - 1.0 && half_of(mode_hz))
 }
 
 /// what a present that would only repeat the last picture does.
@@ -205,6 +270,59 @@ mod tests {
     }
 
     #[test]
+    fn frame_generation_presents_twice_a_refresh_where_the_display_has_120_hz() {
+        let presents_at = |generation, game_at_60, display: &[f32]| {
+            let chosen = Presents::chosen(generation, game_at_60, display);
+            (chosen.multiplier, chosen.per_refresh, chosen.rate_hz())
+        };
+        let presents = |generation, display: &[f32]| presents_at(generation, true, display);
+        let displays: [(&[f32], bool); 7] = [
+            (&[60.0], false),
+            (&[60.0, 90.0], false),
+            (&[60.000004, 120.00001], true),
+            (&[60.0, 90.0, 120.0], true),
+            (&[60.0, 144.0], false),
+            (&[60.0, 120.0, 144.0], true),
+            (&[], false),
+        ];
+        for (display, fast) in displays {
+            assert_eq!(presents(None, display), (1, 1, 60.0), "{display:?}");
+            for multiplier in 2..=4 {
+                let expected = if fast { (multiplier, 2, 120.0) } else { (2, 1, 60.0) };
+                assert_eq!(presents(Some(multiplier), display), expected, "{multiplier}x on {display:?}");
+            }
+            // a 30 fps game: only 2x has no more than 60 pictures a second to show
+            assert_eq!(presents_at(None, false, display), (1, 1, 60.0), "{display:?}");
+            assert_eq!(presents_at(Some(2), false, display), (2, 1, 60.0), "{display:?}");
+            let expected = if fast { (4, 2, 120.0) } else { (2, 1, 60.0) };
+            assert_eq!(presents_at(Some(4), false, display), expected, "{display:?}");
+        }
+        // drivers report panels just under their nominal rate, and a 240 Hz panel holds 120 evenly
+        assert_eq!(presents(Some(2), &[119.88]), (2, 2, 120.0));
+        assert_eq!(presents(Some(2), &[240.0]), (2, 2, 120.0));
+    }
+
+    #[test]
+    fn a_game_counts_as_60_fps_from_a_second_of_mostly_new_pictures() {
+        let mut pace = GamePace::default();
+        // one second of refreshes, a new picture in `pictures` of them
+        let mut second = |pictures: u32| {
+            (0..GamePace::WINDOW).for_each(|refresh| pace.refresh(u64::from(refresh < pictures)));
+            pace.at_60
+        };
+        assert!(!second(30));
+        assert!(second(60));
+        // late pictures and a heavy stretch keep it at 60, a 30 fps scene or a still screen do not
+        assert!(second(50));
+        assert!(second(40));
+        assert!(!second(30));
+        // and they do not take a 30 fps game to 60
+        assert!(!second(40));
+        assert!(second(48));
+        assert!(!second(0));
+    }
+
+    #[test]
     fn repeats_are_left_out_only_while_the_gpu_is_behind_by_default() {
         assert_eq!(Repeats::chosen(0, false), Repeats::SkipWhileBehind);
         assert_eq!(Repeats::chosen(1, false), Repeats::Skip);
@@ -216,11 +334,18 @@ mod tests {
     }
 
     #[test]
-    fn two_presents_a_frame_on_a_60_hz_panel_count_as_held() {
+    fn two_presents_a_frame_on_a_panel_below_120_hz_count_as_held() {
         let window = |fps: f64| Duration::from_secs_f64(PACE_WINDOW as f64 / fps);
-        assert!(held_at_60(PACE_WINDOW, window(30.0)));
-        assert!(!held_at_60(PACE_WINDOW, window(60.0)));
-        assert!(!held_at_60(PACE_WINDOW, window(48.0)));
+        let held = |fps, mode_hz| held_below_120(PACE_WINDOW, window(fps), mode_hz);
+        assert!(held(30.0, 60.0));
+        assert!(held(30.0, 120.0));
+        assert!(held(30.0, 0.0));
+        assert!(!held(60.0, 60.0));
+        assert!(!held(48.0, 90.0));
+        // set to 90 Hz
+        assert!(held(45.0, 90.0));
+        // a slow GPU on a panel at 120 Hz
+        assert!(!held(45.0, 120.00001));
     }
 
     #[test]

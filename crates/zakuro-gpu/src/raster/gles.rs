@@ -2958,11 +2958,19 @@ impl Gles {
             gl.dispatch_compute(up(t.copy.0).div_ceil(8), up(t.copy.1).div_ceil(8), 1);
             gl.memory_barrier(glow::ALL_BARRIER_BITS);
         });
-        let target = &mut self.surfaces[target];
-        target.drew((0, target.height));
-        target.screen_batch += 1;
-        self.end_batch();
+        self.transferred(memory, target);
         Ok(true)
+    }
+
+    /// the GPU wrote a transfer's output, which memory gets when something
+    /// asks. the CPU's writes there ask first, as under Vulkan: without it
+    /// Pokémon-Amie's touch test read a copy that never came down.
+    fn transferred<M: GpuMemory>(&mut self, memory: &mut M, target: usize) {
+        let surface = &mut self.surfaces[target];
+        surface.drew((0, surface.height));
+        surface.screen_batch += 1;
+        memory.guard_writes(surface.addr, surface.size() - surface.tail_gap);
+        self.end_batch();
     }
 
     /// lays a light bloom over the color buffer the GPU holds at addr, size bytes of it, and
@@ -3157,10 +3165,7 @@ impl Gles {
                 gl.memory_barrier(glow::ALL_BARRIER_BITS);
             }
         });
-        let target = &mut self.surfaces[target];
-        target.drew((0, target.height));
-        target.screen_batch += 1;
-        self.end_batch();
+        self.transferred(memory, target);
         Ok(true)
     }
 
@@ -5175,6 +5180,65 @@ mod tests {
         fn write(&mut self, addr: u32, data: &[u8]) {
             self.0[addr as usize..addr as usize + data.len()].copy_from_slice(data);
         }
+    }
+
+    /// Pokémon-Amie and Refresh test the touched spot on a copy of a picture
+    /// the GPU drew, which the CPU writes into first: that write has to bring
+    /// the copy down, as under Vulkan.
+    #[test]
+    fn a_copy_the_gpu_made_asks_for_the_cpu_writes() {
+        struct Guarded(Flat, Vec<(u32, u32)>);
+        impl GpuMemory for Guarded {
+            fn read(&mut self, addr: u32, out: &mut [u8]) {
+                self.0.read(addr, out)
+            }
+            fn write(&mut self, addr: u32, data: &[u8]) {
+                self.0.write(addr, data)
+            }
+            fn guard_writes(&mut self, addr: u32, len: u32) {
+                self.1.push((addr, len))
+            }
+        }
+        let mut gles = match Gles::new() {
+            Ok(gles) => gles,
+            Err(error) => {
+                eprintln!("no OpenGL ES here, skipped: {error}");
+                return;
+            }
+        };
+        let format = ColorFormat::Rgba8;
+        let (input, output, side) = (0x1000u32, 0x10000u32, 32u32);
+        let len = side * side * 4;
+        let drawn = input as usize..(input + len) as usize;
+        let copied = output as usize..(output + len) as usize;
+        let mut memory = Guarded(Flat(vec![0; 0x20000]), Vec::new());
+        for (i, byte) in memory.0.0[drawn.clone()].iter_mut().enumerate() {
+            *byte = (i * 37 + i / 5) as u8;
+        }
+        let index = gles.surface_rows(&mut memory, input, (side, side), Kind::Color(format), true, None).unwrap();
+        gles.surfaces[index].drew((0, side));
+        let transfer = Transfer {
+            input,
+            output,
+            input_width: side,
+            input_height: side,
+            output_width: side,
+            output_height: side,
+            copy: (side, side),
+            scale: (1, 1),
+            flip: false,
+            input_linear: false,
+            output_tiled: true,
+            input_format: format,
+            output_format: format,
+            column: 0,
+        };
+        assert!(gles.display_transfer(&mut memory, &transfer).unwrap());
+        assert_eq!(memory.1, [(output, len)]);
+        assert!(memory.0.0[copied.clone()].iter().all(|&byte| byte == 0), "the copy stayed on the GPU");
+        // what the CPU's write there does before it lands
+        gles.sync(&mut memory, output, len).unwrap();
+        assert_eq!(memory.0.0[copied], memory.0.0[drawn]);
     }
 
     /// the copy of a drawn texture as the GPU holds it, RGBA rows from the

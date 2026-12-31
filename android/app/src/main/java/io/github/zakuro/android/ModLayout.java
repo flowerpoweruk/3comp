@@ -385,10 +385,23 @@ final class ModLayout {
         return String.join(", ", names.subList(0, Math.min(4, names.size()))) + (names.size() > 4 ? " and " + (names.size() - 4) + " more" : "");
     }
 
+    /** What a file only the console's plugin loader has a use for is, and why it is refused; null for any other type. */
+    private static String unusable(String type) {
+        switch (type) {
+            case "chpack": return "a character pack for the CTGP-7 mod. Mario Kart 7 can't read it without CTGP-7, which " + Glass.APP_NAME + " can't run.";
+            case "3gx": return "a 3GX plugin. " + Glass.APP_NAME + " can't run plugins.";
+            default: return null;
+        }
+    }
+
     /** Why a folder that is neither a mod nor a texture pack is refused: what it holds, and what would make it a mod. */
     static String refusal(ImportPlan.Source source, ImportPlan.Entry picked, String what, String titleId, boolean setUp) throws IOException {
         List<String> names = new ArrayList<>();
-        for (Loose file : looseFiles(source, picked, titleId)) names.add(file.path);
+        for (Loose file : looseFiles(source, picked, titleId)) {
+            String purpose = unusable(extension(file.source.name));
+            if (purpose != null) return "This " + what + " holds " + file.path + ", " + purpose;
+            names.add(file.path);
+        }
         return "This " + what + " holds neither a mod (romfs, ips or modpacks folders, or a code patch) nor PNG pictures (a texture pack). "
                 + (names.isEmpty() ? "It holds no files for this game."
                 : "It holds " + list(names) + (setUp ? ", and none of them could be placed among the game's files." : ". Loose game files can be placed only once the game is set up."));

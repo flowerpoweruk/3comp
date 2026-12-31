@@ -43,8 +43,6 @@ public final class Game extends NativeActivity {
         setPerfLevel(dockedPerf, inBar ? perfLevel : 0);
     }
     private static void setPerfLevel(PerfOverlay overlay, int level) { if (overlay != null && overlay.level() != level) overlay.setLevel(level); }
-    /** ExaltDS's sidebar switch for the device HUD: shown or hidden from the next tick. */
-    void setDeviceHud(boolean on) { if (settings != null) settings.values.put("device_hud", on); }
     /** The sidebar's Fast Forward choices, from now on: the top level (2 or 3) in the argument's low 2 bits, 4 for hold (bridge.rs decode). */
     void setFastForward(int max, boolean hold) {
         // this copy is saved again by the layout button, so it has to carry the sidebar's choice
@@ -296,8 +294,24 @@ public final class Game extends NativeActivity {
         dismissSecondDisplay();
         super.onStop();
     }
-    /** The display the bottom screen is shown on, or null when there is only one screen. */
-    android.view.Display bottomDisplay() { return secondDisplay == null ? null : secondDisplay.getDisplay(); }
+    /** JNI signature ()[F: the refresh rates, Hz, this window's display offers at its current resolution. */
+    public float[] displayRefreshRates() {
+        android.view.Display display = getDisplay();
+        android.view.Display.Mode current = display.getMode();
+        android.view.Display.Mode[] modes = java.util.Arrays.stream(display.getSupportedModes())
+                .filter(mode -> mode.getPhysicalWidth() == current.getPhysicalWidth() && mode.getPhysicalHeight() == current.getPhysicalHeight())
+                .toArray(android.view.Display.Mode[]::new);
+        float[] rates = new float[modes.length];
+        for (int i = 0; i < modes.length; i++) rates[i] = modes[i].getRefreshRate();
+        return rates;
+    }
+    /** JNI signature ()F: the refresh rate, Hz, of the mode this window's display is in now. */
+    public float displayRefreshRate() { return getDisplay().getMode().getRefreshRate(); }
+    /** The runtime's swap state (updateSwappedScreens): the Touch screen button and binding change it without keeping it. */
+    private boolean screensSwapped;
+    public void updateSwappedScreens(boolean on) { runOnUiThread(() -> screensSwapped = on); }
+    /** The second display while it has the bottom screen; null on one screen, and while swapped (it is on the game's own). */
+    android.view.Display bottomDisplay() { return secondDisplay == null || screensSwapped ? null : secondDisplay.getDisplay(); }
     private void dismissSecondDisplay() {
         if (secondDisplay != null) secondDisplay.dismiss();
         secondDisplay = null;
@@ -343,18 +357,21 @@ public final class Game extends NativeActivity {
             nativeSecondTouch(pressed,event.getX(),event.getY(),v.getWidth(),v.getHeight());
             return true;
         });
+        // a container even without the HUD: its padding (fullscreen, below) keeps the surface clear of bars still shown
+        android.widget.FrameLayout screen = new android.widget.FrameLayout(presentation.getContext());
+        screen.addView(surface, new android.widget.FrameLayout.LayoutParams(-1, -1));
         if (exalt) {
             // the device HUD over the space the bottom screen leaves free at the top (the picture is docked to the
             // bottom: geometry.rs), or along the bottom edge where the screen is 4:3 or the picture fills it
-            android.widget.FrameLayout screen = new android.widget.FrameLayout(presentation.getContext());
-            screen.addView(surface, new android.widget.FrameLayout.LayoutParams(-1, -1));
             HudBar bar = new HudBar(presentation.getContext());
             bar.setVisibility(android.view.View.GONE);
             screen.addView(bar, new android.widget.FrameLayout.LayoutParams(-1, -2, android.view.Gravity.BOTTOM));
             PerfOverlay barPerf = new PerfOverlay(presentation.getContext(), this::nativeFrameTimes);
             screen.addView(barPerf, new android.widget.FrameLayout.LayoutParams(-2, -2, android.view.Gravity.BOTTOM | android.view.Gravity.START));
             screen.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
-                int width = r - l, height = b - t, free = settings.flag("external_stretch") ? 0 : height - width * 3 / 4;
+                // the room the surface has, which is what the runtime places the screen in
+                int width = r - l - v.getPaddingLeft() - v.getPaddingRight(), height = b - t - v.getPaddingTop() - v.getPaddingBottom();
+                int free = settings.flag("external_stretch") ? 0 : height - width * 3 / 4;
                 float barPx = bar.baseHeight();
                 boolean room = free >= barPx;
                 // where the screen leaves room above the picture (the AYN Thor), the bar is a little larger, up to 1.4×
@@ -375,9 +392,11 @@ public final class Game extends NativeActivity {
             });
             hudBar = bar;
             dockedPerf = barPerf;
-            presentation.setContentView(screen);
-        } else presentation.setContentView(surface);
+        }
+        presentation.setContentView(screen);
         presentation.getWindow().addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        // Android's bars are hidden on this display as on the game's own; it needs the content set first
+        GamePicker.fullscreen(presentation.getWindow(), screen);
         presentation.setOnDismissListener(d -> {
             if (secondDisplay != presentation) return;
             dismissSecondDisplay();
@@ -480,13 +499,11 @@ public final class Game extends NativeActivity {
                 String now = android.text.format.DateFormat.getTimeFormat(Game.this).format(new java.util.Date());
                 String text;
                 if (exalt) {
-                    // ExaltDS: the device HUD, in its bar on the bottom screen, or here (top right) on one screen
+                    // ExaltDS: the device HUD, in its bar on the second display's bottom screen, or here (top right)
                     boolean on = settings.flag("device_hud");
-                    HudBar bar = secondDisplay != null ? hudBar : null; // the bar of the bottom screen that is shown
-                    if (bar != null) {
-                        bar.setVisibility(on ? android.view.View.VISIBLE : android.view.View.GONE);
-                        if (on) bar.update(now, batteryLevel, batteryCharging);
-                    }
+                    HudBar bar = bottomDisplay() != null ? hudBar : null; // the bar of the bottom screen that is shown
+                    if (hudBar != null) hudBar.setVisibility(on && bar != null ? android.view.View.VISIBLE : android.view.View.GONE);
+                    if (on && bar != null) bar.update(now, batteryLevel, batteryCharging);
                     placePerf();
                     // the HUD shows the time and the battery; without it the corner shows whichever is switched on
                     boolean time = on ? bar == null : settings.flag("show_clock"), battery = on ? bar == null : settings.flag("show_battery");
@@ -534,6 +551,7 @@ public final class Game extends NativeActivity {
         String id = getIntent().getStringExtra("game_id");
         if (id == null) return;
         settings = GameSettings.load(this, id);
+        screensSwapped = settings.flag("swap_screens"); // as the runtime starts with
         useOrientation();
         if(settings.flag("show_battery") || exalt) {
             registerReceiver(batteryReceiver,new android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED)); batteryRegistered=true;
@@ -595,15 +613,18 @@ public final class Game extends NativeActivity {
     }
     /**
      * The sidebar's choices that no command above carries (the overlays, orientation, sticks, sound and controller
-     * bindings), from now on: the overlay switches into this launch's copy for the corner's next tick, the rest to the
-     * native side.
+     * bindings), from now on: the overlay switches into this launch's copy for the corner's next tick, the second
+     * display's stretch for its HUD bar, the rest to the native side.
      */
     void useLiveSettings(GameSettings from) {
-        for (String key : new String[]{"show_fps", "show_clock", "show_battery"}) settings.values.put(key, from.values.get(key));
+        for (String key : new String[]{"show_fps", "show_clock", "show_battery", "device_hud"}) settings.values.put(key, from.values.get(key));
         if (!settings.flag("show_fps")) nativeStats = "";
         // only its own change: any other would undo the touch controls' rotate button
         Object orientation = from.values.get("orientation");
         if (!orientation.equals(settings.values.put("orientation", orientation))) useOrientation();
+        // the HUD bar's place depends on it, and is worked out when the second display is laid out
+        Object fill = from.values.get("external_stretch");
+        if (!fill.equals(settings.values.put("external_stretch", fill)) && hudBar != null) ((android.view.View) hudBar.getParent()).requestLayout();
         nativeLiveSettings(from.json());
     }
     /** The sidebar's reset of the touch controls' arrangement, which every game shares; which controls show is kept. */
@@ -673,6 +694,11 @@ public final class Game extends NativeActivity {
     private void nextLayout() {
         String[] cycle = layoutChoices();
         useLayout(cycle[(java.util.Arrays.asList(cycle).indexOf(layout()) + 1) % cycle.length]);
+    }
+    /** Which screen each display has from now on, kept for next time (bridge.rs decode). */
+    void useSwappedScreens(boolean on) {
+        keep("swap_screens", on);
+        nativeCommand(SWAP | ((on ? 2 : 1) << 4));
     }
     /** A layout from now on, kept for next time: on a phone for the way it is held now (phoneLayout). */
     void useLayout(String next) {
@@ -1165,6 +1191,9 @@ public final class Game extends NativeActivity {
         if (cleared != null) android.widget.Toast.makeText(this, cleared, android.widget.Toast.LENGTH_LONG).show();
         palette=new Palette(this);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        // Android 15+ sets a frame rate of its own on a window's layer, over the one native code asked for there: the
+        // game draws into this window's surface, so a 120 Hz panel stayed at 120 and 60 fps games ran unevenly
+        if (android.os.Build.VERSION.SDK_INT >= 35) getWindow().setFrameRatePowerSavingsBalanced(false);
         fullscreen();
         overlays();
         displays = (android.hardware.display.DisplayManager)getSystemService(DISPLAY_SERVICE);

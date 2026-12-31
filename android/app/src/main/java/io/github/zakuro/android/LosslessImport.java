@@ -18,7 +18,7 @@ final class LosslessImport {
     static final float[] MULTIPLIERS = {2, 4}, FLOWS = {25, 50, 75, 100};
     static final String[] MULTIPLIER_NAMES = {"2×", "4×"}, FLOW_NAMES = {"25%", "50%", "75%", "100%"};
     /** Told under the 3comp menus' Frame generation switches (the settings dialog has each switch's own help). */
-    static final String HINTS = "4× runs the panel at 120 Hz (2× if Android holds it at 60 Hz). Top screen only; adds input delay, and text can smear. Use a Turnip driver.";
+    static final String HINTS = "Runs a 120 Hz screen at 120 Hz (2×: only in 60 fps scenes); a 60 Hz screen gains in 30 fps scenes only. Top screen only; adds input delay, and text can smear. Use a Turnip driver.";
     private static final int SHADERS = 26;
     private static final long MAX_BYTES = 64L << 20;
     private static final String NOT_IT = "Choose Lossless.dll from your own Lossless Scaling folder. Shaders already imported are unchanged.";

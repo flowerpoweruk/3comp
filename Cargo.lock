@@ -3128,7 +3128,7 @@ dependencies = [
 [[package]]
 name = "recomp-abi"
 version = "0.1.0"
-source = "git+https://github.com/teton-dev/3dsrecomp?rev=d039c0a1554ee9cdfe8919dba778e2ffc37eac59#d039c0a1554ee9cdfe8919dba778e2ffc37eac59"
+source = "git+https://github.com/teton-dev/3dsrecomp?rev=dfaacfaf87a733b6c49a91c969a12e41b90527d4#dfaacfaf87a733b6c49a91c969a12e41b90527d4"
 dependencies = [
  "libc",
  "libloading",
@@ -3139,7 +3139,7 @@ dependencies = [
 [[package]]
 name = "recomp3ds"
 version = "0.1.0"
-source = "git+https://github.com/teton-dev/3dsrecomp?rev=d039c0a1554ee9cdfe8919dba778e2ffc37eac59#d039c0a1554ee9cdfe8919dba778e2ffc37eac59"
+source = "git+https://github.com/teton-dev/3dsrecomp?rev=dfaacfaf87a733b6c49a91c969a12e41b90527d4#dfaacfaf87a733b6c49a91c969a12e41b90527d4"
 dependencies = [
  "libc",
  "recomp-abi",
@@ -3310,6 +3310,15 @@ name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
+
+[[package]]
+name = "ruzstd"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69e4ce4a039f42bf25920b95667e4d789e98749ab11bbb8d2c2936f788421bb5"
+dependencies = [
+ "twox-hash",
+]
 
 [[package]]
 name = "safe_arch"
@@ -4723,6 +4732,7 @@ version = "0.2.30"
 dependencies = [
  "android-activity",
  "ash",
+ "bytemuck",
  "exalt-mods",
  "jni 0.21.1",
  "libloading",
@@ -4806,6 +4816,7 @@ dependencies = [
  "crc32fast",
  "log",
  "memmap2",
+ "ruzstd",
  "sha2",
  "thiserror 2.0.20",
  "zakuro-common",

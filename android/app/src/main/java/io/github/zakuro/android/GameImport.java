@@ -413,7 +413,10 @@ final class GameImport {
         synchronized (PackMerge.LOCK) { PackMerge.recover(modsDir(version, id), stageParent(context, version), MOVE); }
     }
     /** Puts file into folder as name (both on the same card), unless it is that file already; gives the folder. */
-    private static File onCard(File file, File folder, String name) throws Exception {
+    static File onCard(File file, File folder, String name) throws Exception {
+        // a rebuild hands over the card's own file, noted before it compiled: were it gone, the new version would link
+        // an empty folder and the one it replaces would be removed with whatever files it has by then
+        if (!file.isFile()) throw new IOException(name + " is no longer where it was (" + file + "), so nothing was installed. Try again.");
         mkdir(folder);
         File target = new File(folder, name);
         if (!file.getCanonicalFile().equals(target.getCanonicalFile())) {

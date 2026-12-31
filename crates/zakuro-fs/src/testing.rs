@@ -68,6 +68,51 @@ pub fn cia(title_id: u64, version: u16, contents: &[(u16, Option<&[u8]>)]) -> Ve
     out
 }
 
+/// image as partition 0 of a cartridge (.cci).
+pub fn cci(image: &[u8]) -> Vec<u8> {
+    const AT: usize = 0x4000;
+    let mut out = vec![0; AT];
+    let units = |bytes: usize| (bytes.div_ceil(0x200) as u32).to_le_bytes();
+    put(&mut out, 0x100, b"NCSD");
+    put(&mut out, 0x104, &units(AT + image.len()));
+    put(&mut out, 0x120, &units(AT));
+    put(&mut out, 0x124, &units(image.len()));
+    out.extend_from_slice(image);
+    out
+}
+
+/// image as a compressed dump (z3ds.rs), frame bytes to a frame, with metadata before them as
+/// Azahar writes it.
+pub fn z3ds(image: &[u8], frame: usize) -> Vec<u8> {
+    let (mut stream, mut table) = (Vec::new(), Vec::new());
+    for chunk in image.chunks(frame) {
+        let packed = ruzstd::encoding::compress_to_vec(chunk, ruzstd::encoding::CompressionLevel::Fastest);
+        table.extend((packed.len() as u32).to_le_bytes());
+        table.extend((chunk.len() as u32).to_le_bytes());
+        stream.extend(packed);
+    }
+    let count = (table.len() / 8) as u32;
+    table.extend(count.to_le_bytes());
+    table.push(0);
+    table.extend(0x8F92_EAB1u32.to_le_bytes());
+    stream.extend(0x184D_2A5Eu32.to_le_bytes());
+    stream.extend((table.len() as u32).to_le_bytes());
+    stream.extend(table);
+
+    let metadata = [1; 0x20];
+    let mut out = vec![0; 0x20];
+    put(&mut out, 0, b"Z3DS");
+    put(&mut out, 4, b"NCSD");
+    out[8] = 1;
+    put(&mut out, 0xA, &0x20u16.to_le_bytes());
+    put(&mut out, 0xC, &(metadata.len() as u32).to_le_bytes());
+    put(&mut out, 0x10, &(stream.len() as u64).to_le_bytes());
+    put(&mut out, 0x18, &(image.len() as u64).to_le_bytes());
+    out.extend(metadata);
+    out.extend(stream);
+    out
+}
+
 /// writes data to a file in the temporary folder named for test.
 pub fn write(test: &str, name: &str, data: &[u8]) -> std::path::PathBuf {
     let path = std::env::temp_dir().join(format!("zakuro-{}-{test}-{name}", std::process::id()));

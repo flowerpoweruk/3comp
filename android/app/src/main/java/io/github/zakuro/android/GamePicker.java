@@ -1855,7 +1855,11 @@ public final class GamePicker extends Activity implements DisplayManager.Display
         Context app = getApplicationContext();
         new Thread(() -> {
             String done;
+            ExaltSetup.Workspace job = null;
             try {
+                // held as a move of all games holds it: a rebuild notes where the game's files are when it starts and
+                // installs against that minutes later, so none may move meanwhile; taken before the game is ended
+                job = ExaltSetup.Workspace.begin(new File(app.getFilesDir(), "setup"));
                 if (id.equals(runningGame(app))) {
                     // it started after the warning was shown: the player hasn't been told it ends
                     if (!moveWarnedRunning) throw new java.io.IOException(name(id) + " is running now: moving its files ends it. Choose the move again to confirm.");
@@ -1866,6 +1870,8 @@ public final class GamePicker extends Activity implements DisplayManager.Display
             } catch (Exception e) {
                 done = e.getMessage() == null ? e.toString() : e.getMessage();
                 Log.w(TAG, "Moving " + id + (toCard ? " to the card" : " to internal storage"), e);
+            } finally {
+                if (job != null) job.end();
             }
             String result = done;
             handler.post(() -> {

@@ -19,12 +19,35 @@ pub struct Level3Header {
     pub file_data_offset: u32,
 }
 
+/// a level-3 image's header, which starts with this as its own length.
+pub(crate) const LEVEL3_HEADER_SIZE: u32 = 0x28;
+
+impl Level3Header {
+    /// r starts at the level-3 image.
+    pub(crate) fn read(r: &Reader<'_>) -> Result<Level3Header, FsError> {
+        if r.u32(0x00)? != LEVEL3_HEADER_SIZE {
+            return Err(FsError::BadRomFs("level 3 header is not 0x28 bytes"));
+        }
+        Ok(Level3Header {
+            dir_hash_offset: r.u32(0x04)?,
+            dir_hash_size: r.u32(0x08)?,
+            dir_meta_offset: r.u32(0x0C)?,
+            dir_meta_size: r.u32(0x10)?,
+            file_hash_offset: r.u32(0x14)?,
+            file_hash_size: r.u32(0x18)?,
+            file_meta_offset: r.u32(0x1C)?,
+            file_meta_size: r.u32(0x20)?,
+            file_data_offset: r.u32(0x24)?,
+        })
+    }
+}
+
 /// marker used by the metadata tables for "no such entry".
 pub const INVALID: u32 = 0xFFFF_FFFF;
 
 /// the most bytes a metadata table may claim. a game's tables are a few
 /// MiB at most; a header claiming more is damage, and is not copied out.
-const MAX_META_BYTES: u32 = 64 << 20;
+pub(crate) const MAX_META_BYTES: u32 = 64 << 20;
 /// the deepest a directory may sit under the root. games nest a handful
 /// deep; the bound keeps recursive walkers (naga's all_files) off the end
 /// of their stacks.
@@ -93,21 +116,7 @@ impl RomFs {
     /// IVFC hash tree in front of it.
     pub fn parse_level3(data: &[u8], base: u64) -> Result<RomFs, FsError> {
         let r = Reader::new(data).at(base as usize)?;
-        let header_len = r.u32(0x00)?;
-        if header_len != 0x28 {
-            return Err(FsError::BadRomFs("level 3 header is not 0x28 bytes"));
-        }
-        let header = Level3Header {
-            dir_hash_offset: r.u32(0x04)?,
-            dir_hash_size: r.u32(0x08)?,
-            dir_meta_offset: r.u32(0x0C)?,
-            dir_meta_size: r.u32(0x10)?,
-            file_hash_offset: r.u32(0x14)?,
-            file_hash_size: r.u32(0x18)?,
-            file_meta_offset: r.u32(0x1C)?,
-            file_meta_size: r.u32(0x20)?,
-            file_data_offset: r.u32(0x24)?,
-        };
+        let header = Level3Header::read(&r)?;
         if header.dir_meta_size > MAX_META_BYTES || header.file_meta_size > MAX_META_BYTES {
             return Err(FsError::BadRomFs("a metadata table is impossibly large"));
         }

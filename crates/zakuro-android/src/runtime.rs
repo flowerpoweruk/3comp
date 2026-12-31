@@ -3,7 +3,7 @@ use crate::{
     bridge::{self, Command},
     geometry,
     input::Input,
-    pacing::{emulation_rates, held_at_60, next_deadline, outruns_60, percentiles, Repeats, TwinRest, PACE_WINDOW},
+    pacing::{emulation_rates, held_below_120, next_deadline, outruns_60, percentiles, GamePace, Presents, Repeats, TwinRest, PACE_WINDOW, REFRESH_HZ},
     presentation::cpu_pixels,
     platform,
     sensors::Sensors,
@@ -84,6 +84,20 @@ fn request_frame_rate(window: &Window, rate: f32) {
     let result = unsafe { ANativeWindow_setFrameRate(window.0.ptr().as_ptr(), rate, 1) };
     log::info!("ANativeWindow_setFrameRate({rate}, fixed_source) = {result}");
 }
+/// The refresh rates of the display the game's window is on, none when Android won't say (frame generation then
+/// presents once a refresh).
+fn window_display_rates(app: &AndroidApp) -> Vec<f32> {
+    match platform::display_refresh_rates(app) {
+        Ok(rates) => {
+            log::info!("the window's display offers {rates:?} Hz");
+            rates
+        }
+        Err(error) => {
+            log::warn!("could not read the display's refresh rates: {error}");
+            Vec::new()
+        }
+    }
+}
 impl HasWindowHandle for Window {
     fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
         self.0.window_handle()
@@ -115,18 +129,18 @@ struct Surface {
 impl Surface {
     fn new(window: NativeWindow, settings: &Advanced, entry: ash::Entry) -> Result<Self, String> {
         let window = Window(window);
-        request_frame_rate(&window, 60.0);
+        request_frame_rate(&window, REFRESH_HZ);
         let size = (
             window.0.width().max(1) as u32,
             window.0.height().max(1) as u32,
         );
         let presenter = VulkanPresenter::with_entry(&window, size, entry).map_err(|e| {
-            format!("Could not start Vulkan. Zakuro needs a Vulkan 1.3 capable driver. {e}")
+            format!("Could not start Vulkan. Zakuro needs a Vulkan 1.1 capable driver. {e}")
         })?;
         let mut surface = Self {
             presenter,
             window,
-            rate: 60.0,
+            rate: REFRESH_HZ,
             shared: false,
             settings: settings.clone(),
             cursor_texture: false,
@@ -148,13 +162,13 @@ impl Surface {
         shared: std::sync::Arc<zakuro_gpu::SharedDevice>,
     ) -> Result<Self, String> {
         let window = Window(window);
-        request_frame_rate(&window, 60.0);
+        request_frame_rate(&window, REFRESH_HZ);
         let size = (window.0.width().max(1) as u32, window.0.height().max(1) as u32);
         let presenter = VulkanPresenter::with_shared(&window, size, shared).map_err(|e| e.to_string())?;
         let mut surface = Self {
             presenter,
             window,
-            rate: 60.0,
+            rate: REFRESH_HZ,
             shared: true,
             settings: settings.clone(),
             cursor_texture: false,
@@ -185,6 +199,8 @@ impl Surface {
     }
     fn configure(&mut self, settings: &Advanced) {
         self.settings = settings.clone();
+        // the same pictures placed or filtered differently are not a repeat
+        self.last_pictures = None;
         self.presenter.set_layout(geometry::layout(settings));
         self.presenter.set_top_width(settings.top_width);
         self.presenter
@@ -685,8 +701,13 @@ pub fn run(app: &AndroidApp) -> Result<Ended, String> {
     let (mut overlay_game, mut overlay_at) = (hud_game, Instant::now());
     let mut hud_distinct = pictures_shown();
     let mut told_frame_generation_failed = false;
+    // the window's display, and whether it turned out to be held below 120 Hz though it offers it
+    let (mut display_hz, mut panel_held_below_120) = (Vec::new(), false);
+    // multiplier and per_tick follow the display and the game's pace (Presents) while it runs
+    let mut game_pace = GamePace::default();
     let mut frame_generation = app.internal_data_path().map(|files| framegen::FrameGenOptions {
-        multiplier: if settings.frame_generation_multiplier >= 4 { 4 } else { 2 },
+        multiplier: 2,
+        per_tick: 1,
         flow_percent: settings.frame_generation_flow.clamp(25, 100) as u32,
         dir: files.join("lsfg"),
     });
@@ -713,6 +734,7 @@ pub fn run(app: &AndroidApp) -> Result<Ended, String> {
             };
             match event {
                 MainEvent::InitWindow { .. } => {
+                    display_hz = window_display_rates(app);
                     // Back from an app switch: same device, so GPU images stay shared at full resolution.
                     let reattached = match (parked.take(), app.native_window()) {
                         (Some(mut s), Some(window)) => match s.reattach(window) {
@@ -765,6 +787,8 @@ pub fn run(app: &AndroidApp) -> Result<Ended, String> {
                     input.finger = None;
                 }
                 MainEvent::ConfigChanged { .. } => {
+                    // a fold or a move to another screen changes the display
+                    display_hz = window_display_rates(app);
                     rotation = platform::rotation(app).unwrap_or(rotation);
                     if let Some(s) = &mut surface {
                         s.follow_window(&mut settings, second.is_some());
@@ -843,7 +867,15 @@ pub fn run(app: &AndroidApp) -> Result<Ended, String> {
             logged_run_state = Some(run_state);
         }
         if let Some(menu) = bridge::live_settings() {
-            settings.take_live(*menu);
+            // the menu has the game paused, with no touch held, so configuring the screens is all it takes
+            if settings.take_live(*menu) {
+                if let Some(s) = &mut surface {
+                    s.configure(&geometry::display(&settings, false, second.is_some()));
+                }
+                if let Some(external) = &mut second {
+                    external.configure(&geometry::display(&settings, true, true));
+                }
+            }
         }
         for command in bridge::pending() {
             match command {
@@ -879,8 +911,9 @@ pub fn run(app: &AndroidApp) -> Result<Ended, String> {
                     }
                     platform::message(app, "Hold the device still briefly to recalibrate motion");
                 }
-                Command::Swap => {
-                    settings.swap_screens = !settings.swap_screens;
+                Command::Swap(to) => {
+                    settings.swap_screens = to.unwrap_or(!settings.swap_screens);
+                    platform::screens_swapped(app, settings.swap_screens);
                     if let Some(surface) = &mut surface {
                         surface.configure(&geometry::display(&settings, false, second.is_some()));
                     }
@@ -1255,7 +1288,7 @@ pub fn run(app: &AndroidApp) -> Result<Ended, String> {
                 return Err(if settings.gles_renderer {
                     "Could not start the OpenGL ES renderer. Set the game's renderer back to Vulkan in its settings.".into()
                 } else {
-                    "Could not start the Vulkan hardware renderer. Select Software 3D rendering to troubleshoot, or use a compatible Vulkan 1.3 driver.".into()
+                    "Could not start the Vulkan hardware renderer. Select Software 3D rendering to troubleshoot, or use a compatible Vulkan 1.1 driver.".into()
                 });
             }
             // OpenGL ES's pictures are always read back
@@ -1326,7 +1359,7 @@ pub fn run(app: &AndroidApp) -> Result<Ended, String> {
             platform::fast_forward(app, level);
         }
         if input.pressed(&settings, &virtual_input, Binding::TouchScreen) {
-            bridge::request(Command::Swap);
+            bridge::request(Command::Swap(None));
         }
         // Game saves and loads the quick state itself: it takes the state's picture and asks before a load
         if input.pressed(&settings, &virtual_input, Binding::QuickSave) {
@@ -1401,7 +1434,7 @@ pub fn run(app: &AndroidApp) -> Result<Ended, String> {
         // a finger beside the floated touch screen sends it away: one the game brought until it
         // asks again, one the player opened for good (as Swap would)
         if std::mem::take(&mut input.sent_bottom_away) && !(followed.is_some() && director.dismiss()) {
-            bridge::request(Command::Swap);
+            bridge::request(Command::Swap(None));
         }
         s.show_one_screen(shows.map(|shows| shows.layout));
         s.buttons.show(shows.is_some_and(|shows| shows.page.is_some()));
@@ -1434,6 +1467,7 @@ pub fn run(app: &AndroidApp) -> Result<Ended, String> {
         {
             let drawn = zakuro_core::GAME_FRAMES.load(std::sync::atomic::Ordering::Relaxed);
             let new = drawn.wrapping_sub(overlay_game);
+            game_pace.refresh(new);
             if new > 0 {
                 let now = Instant::now();
                 // several pictures in one loop (fast-forward) share the time evenly; a paused stretch is one long frame
@@ -1480,10 +1514,21 @@ pub fn run(app: &AndroidApp) -> Result<Ended, String> {
             told_frame_generation_failed = true;
             platform::message(app, "Frame generation could not start on this device or driver. The game goes on without it.");
         }
-        let generating = settings.frame_generation && !failed && display_paced && s.shared && settings.frame_cap == 60;
-        let generation = frame_generation.as_ref().filter(|_| generating);
-        s.presenter.set_frame_generation(generation);
-        s.set_rate(generation.map_or(60.0, |options| options.per_tick() as f32 * 60.0));
+        let generating = settings.frame_generation && !failed && display_paced && s.shared && settings.frame_cap == 60
+            && !settings.top_on_second(second.is_some());
+        let chosen = if settings.frame_generation_multiplier >= 4 { 4 } else { 2 };
+        let offered: &[f32] = if panel_held_below_120 { &[REFRESH_HZ] } else { &display_hz };
+        let presents = Presents::chosen((generating && frame_generation.is_some()).then_some(chosen), game_pace.at_60, offered);
+        if let Some(options) = frame_generation.as_mut().filter(|_| generating) {
+            (options.multiplier, options.per_tick) = (presents.multiplier, presents.per_refresh as usize);
+        }
+        s.presenter.set_frame_generation(frame_generation.as_ref().filter(|_| generating));
+        // the second display's window keeps REFRESH_HZ: only the main one gets generated pictures
+        if s.rate != presents.rate_hz() {
+            // frames paced at the old rate say nothing about the panel at the new one
+            (pace_since, pace_frames) = (Instant::now(), 0);
+            s.set_rate(presents.rate_hz());
+        }
         s.presenter.set_vsync((settings.vsync_pacing || generating) && display_paced);
         s.presenter.set_short_queue(settings.short_vsync_queue);
         s.presenter.set_extra_images(u32::from(present_switches & 2 != 0));
@@ -1678,11 +1723,9 @@ pub fn run(app: &AndroidApp) -> Result<Ended, String> {
             pace_frames += 1;
             if pace_frames == PACE_WINDOW {
                 panel_outruns_60 |= outruns_60(pace_frames, pace_since.elapsed());
-                if settings.frame_generation && held_at_60(pace_frames, pace_since.elapsed()) {
-                    if let Some(options) = frame_generation.as_mut().filter(|options| options.multiplier == 4) {
-                        options.multiplier = 2;
-                        platform::message(app, "This screen is set to 60 Hz, so frame generation uses 2× instead of 4×. Allow 120 Hz in the Android display settings for 4×.");
-                    }
+                if presents.per_refresh > 1 && held_below_120(pace_frames, pace_since.elapsed(), platform::display_refresh_rate(app).unwrap_or(0.0)) {
+                    panel_held_below_120 = true;
+                    platform::message(app, "This screen is held below 120 Hz, so frame generation shows 60 pictures a second. Allow 120 Hz in the Android display settings for 120.");
                 }
                 (pace_since, pace_frames) = (Instant::now(), 0);
             }

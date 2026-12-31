@@ -6,6 +6,7 @@ mod views;
 
 use std::collections::BTreeMap;
 
+use recomp_abi::fpcr::Flushing;
 use zakuro_common::memory_map::*;
 use zakuro_common::VAddr;
 use zakuro_cpu::Bus;
@@ -258,12 +259,28 @@ impl Memory {
     pub fn watch_physical(&mut self, paddr: u32, len: u32) -> u64 {
         self.watches += 1;
         let watch = self.watches;
+        let mut pages_to_close: Vec<usize> = Vec::new();
         for page in physical_pages(paddr, len) {
             if let std::collections::hash_map::Entry::Vacant(entry) = self.watched.entry(page) {
                 entry.insert(watch);
                 for index in alias_pages(&self.mappings, page) {
-                    self.set_cpu_pages(Kind::Write, index, index + 1, false);
+                    pages_to_close.push(index);
                 }
+            }
+        }
+        if !pages_to_close.is_empty() {
+            pages_to_close.sort_unstable();
+            pages_to_close.dedup();
+            let mut i = 0;
+            while i < pages_to_close.len() {
+                let start = pages_to_close[i];
+                let mut end = start + 1;
+                i += 1;
+                while i < pages_to_close.len() && pages_to_close[i] == end {
+                    end += 1;
+                    i += 1;
+                }
+                self.set_cpu_pages(Kind::Write, start, end, false);
             }
         }
         watch
@@ -811,6 +828,7 @@ impl Memory {
     /// they stay guarded.
     fn unguard(&mut self, addr: VAddr, len: u32) {
         let Some(sync) = self.gpu_sync else { return };
+        let _flushing = Flushing::host();
         for (from, to) in take_guards(&mut self.guards, addr, len) {
             // SAFETY: the system set it while it runs the CPU, which is the
             // only thing reading through this
@@ -846,6 +864,7 @@ impl Memory {
     /// as unguard does for reads, before the write lands over it.
     fn unguard_writes(&mut self, addr: VAddr, len: u32) {
         let Some(sync) = self.gpu_sync else { return };
+        let _flushing = Flushing::host();
         for (from, to) in take_guards(&mut self.write_guards, addr, len) {
             // SAFETY: as in unguard
             unsafe { (sync.sync_write)(sync.gpu, sync.linear_base, self, from, to - from) };

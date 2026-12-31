@@ -33,19 +33,14 @@ pub fn take_stats() -> (f64, f64, u64) {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct FrameGenOptions {
-    /// pictures shown per game picture: 2 at a 60 Hz panel rate, 4 at 120 Hz.
+    /// pictures made per game picture, the game's own included.
     pub multiplier: u32,
+    /// presents per emulated refresh of 60 Hz: 1 on a 60 Hz panel rate, 2 at 120 Hz.
+    pub per_tick: usize,
     /// the motion search's share of the picture size, percent.
     pub flow_percent: u32,
     /// app-private folder holding the import and the translated shaders.
     pub dir: PathBuf,
-}
-
-impl FrameGenOptions {
-    /// presents per emulated refresh of 60 Hz.
-    pub fn per_tick(&self) -> usize {
-        if self.multiplier == 4 { 2 } else { 1 }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -54,18 +49,20 @@ enum Item {
     Real(usize),
 }
 
-/// what goes up for a new picture, when the last two pictures came `gap` refreshes apart. a game at
-/// the refresh rate has room only for the middle of the generated pictures.
-fn schedule(generated: usize, gap: u32, current: usize) -> VecDeque<Item> {
-    let mut items: VecDeque<Item> = if gap >= 2 {
-        (0..generated).map(Item::Generated).collect()
-    } else if generated >= 3 {
-        [Item::Generated(generated / 2)].into()
-    } else {
-        VecDeque::new()
-    };
-    items.push_back(Item::Real(current));
-    items
+/// what goes up for a new picture, one item per present, when the last two pictures came `gap` refreshes
+/// apart: the generated pictures and then the game's own, spread evenly over the presents until the next one.
+/// with fewer presents than pictures the later ones of each share are shown, so a game at the refresh rate
+/// gets the middle picture at two presents a refresh and only its own at one.
+fn schedule(generated: usize, gap: u32, per_tick: usize, current: usize) -> VecDeque<Item> {
+    // past 2 refreshes apart (a 30 fps game) a gap is mostly a stall or a load, not the game's pace
+    let presents = gap.clamp(1, 2) as usize * per_tick;
+    let pictures = generated + 1;
+    (1..=presents)
+        .map(|present| match (present * pictures).div_ceil(presents) - 1 {
+            last if last == generated => Item::Real(current),
+            between => Item::Generated(between),
+        })
+        .collect()
 }
 
 type Init = unsafe extern "C" fn(vk::PFN_vkGetInstanceProcAddr, vk::Instance, vk::PhysicalDevice, vk::Device, u32, vk::Queue, f32, u64, *const std::ffi::c_char) -> i32;
@@ -143,7 +140,8 @@ pub(super) struct FrameGen {
     images: Vec<OwnImage>,
     width: u32,
     height: u32,
-    per_tick: usize,
+    /// presents per refresh, which may change while the graph runs.
+    pub(super) per_tick: usize,
     pool: vk::CommandPool,
     slots: Vec<Slot>,
     queries: vk::QueryPool,
@@ -232,7 +230,7 @@ impl FrameGen {
             images,
             width,
             height,
-            per_tick: options.per_tick(),
+            per_tick: options.per_tick,
             pool,
             slots,
             queries,
@@ -248,7 +246,8 @@ impl FrameGen {
 
     /// whether this graph makes the pictures the options ask for.
     pub(super) fn follows(&self, options: &FrameGenOptions) -> bool {
-        self.per_tick == options.per_tick()
+        // the two inputs and `multiplier - 1` generated pictures
+        self.images.len() == options.multiplier.max(2) as usize + 1
     }
 
     pub(super) fn fits(&self, gpu: &GpuScreen) -> bool {
@@ -271,12 +270,13 @@ impl FrameGen {
             self.waiting = if self.fed == 1 {
                 [Item::Real(current)].into()
             } else {
-                schedule(self.images.len() - 2, self.gap, current)
+                schedule(self.images.len() - 2, self.gap, self.per_tick, current)
             };
         }
         let mut out = Vec::with_capacity(self.per_tick);
         for _ in 0..self.per_tick {
-            let popped = self.waiting.pop_front();
+            // a picture held for several presents is one new picture
+            let popped = self.waiting.pop_front().filter(|&item| self.showing != Some(item));
             if let Some(item) = popped {
                 self.showing = Some(item);
             }
@@ -451,9 +451,21 @@ mod tests {
     #[test]
     fn a_new_picture_goes_up_after_what_was_made_before_it() {
         use Item::{Generated as G, Real as R};
-        assert_eq!(Vec::from(schedule(3, 2, 1)), [G(0), G(1), G(2), R(1)]);
-        assert_eq!(Vec::from(schedule(3, 1, 0)), [G(1), R(0)]);
-        assert_eq!(Vec::from(schedule(1, 2, 1)), [G(0), R(1)]);
-        assert_eq!(Vec::from(schedule(1, 1, 1)), [R(1)]);
+        // (generated pictures, refreshes apart: 1 for a 60 fps game and 2 for 30, presents per refresh)
+        let shows = |generated, gap, per_tick| Vec::from(schedule(generated, gap, per_tick, 1));
+        // 4x at 120 Hz
+        assert_eq!(shows(3, 2, 2), [G(0), G(1), G(2), R(1)]);
+        assert_eq!(shows(3, 1, 2), [G(1), R(1)]);
+        // 2x at 120 Hz: a 60 fps game doubles, a 30 fps one holds each picture for two presents
+        assert_eq!(shows(1, 1, 2), [G(0), R(1)]);
+        assert_eq!(shows(1, 2, 2), [G(0), G(0), R(1), R(1)]);
+        // 3x at 120 Hz
+        assert_eq!(shows(2, 1, 2), [G(1), R(1)]);
+        assert_eq!(shows(2, 2, 2), [G(0), G(1), R(1), R(1)]);
+        // 60 Hz: only a 30 fps game has room
+        assert_eq!(shows(1, 2, 1), [G(0), R(1)]);
+        assert_eq!(shows(1, 1, 1), [R(1)]);
+        // a stall is paced as 30 fps, not spread over its length
+        assert_eq!(shows(3, 40, 2), shows(3, 2, 2));
     }
 }

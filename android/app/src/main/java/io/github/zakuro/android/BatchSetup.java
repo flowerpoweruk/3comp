@@ -275,7 +275,7 @@ final class BatchSetup {
     private void showStart() {
         title.setText("Set up a folder of games");
         say("Choose the folder your games are in. 3comp looks through it and its subfolders (" + LibraryScan.MAX_DEPTH + " levels down) for your "
-                + "own decrypted .3ds, .cci and .cia files, reads which game each one is, and lists them. Nothing is copied or changed "
+                + "own decrypted .3ds, .cci and .cia files (also compressed: .zcci, .zcia), reads which game each one is, and lists them. Nothing is copied or changed "
                 + "until you press Set Up.");
         say("A game's update and DLC .cia files in the same folder are matched to it.");
         if (state.problem != null) notice(state.problem, look.danger());
@@ -376,7 +376,7 @@ final class BatchSetup {
         title.setText(state.items.isEmpty() ? "No games in " + folderName(state.folder)
                 : state.items.size() + (state.items.size() == 1 ? " game in " : " games in ") + folderName(state.folder));
         if (state.items.isEmpty()) {
-            say("No decrypted .3ds, .cci or .cia game was found in this folder or the " + LibraryScan.MAX_DEPTH + " levels below it.");
+            say("No decrypted .3ds, .cci, .cia, .zcci or .zcia game was found in this folder or the " + LibraryScan.MAX_DEPTH + " levels below it.");
         } else {
             say((fresh == state.items.size() ? "None of them is set up yet." : fresh == 0 ? "All of them are set up already; tick one to set it up again."
                     : fresh + " of them " + (fresh == 1 ? "is" : "are") + " not set up yet.") + " Tick the ones to set up.");
