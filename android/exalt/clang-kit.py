@@ -135,8 +135,16 @@ def main():
         target = RENAMES.get(name.encode(), name.encode()).decode()
         open(os.path.join(libs, target), 'wb').write(renamed(files['lib/' + name]))
 
-    sysroot = os.path.join(ndk, 'toolchains', 'llvm', 'prebuilt', 'windows-x86_64', 'sysroot')
-    clang_lib = os.path.join(ndk, 'toolchains', 'llvm', 'prebuilt', 'windows-x86_64', 'lib', 'clang')
+    prebuilt_root = os.path.join(ndk, 'toolchains', 'llvm', 'prebuilt')
+    host_tag = next(
+        (d for d in ('linux-x86_64', 'windows-x86_64', 'darwin-x86_64', 'darwin-arm64')
+         if os.path.isdir(os.path.join(prebuilt_root, d))),
+        None,
+    )
+    if host_tag is None:
+        sys.exit(f'No LLVM prebuilt toolchain found under {prebuilt_root}')
+    sysroot = os.path.join(prebuilt_root, host_tag, 'sysroot')
+    clang_lib = os.path.join(prebuilt_root, host_tag, 'lib', 'clang')
     os.makedirs(os.path.join(out, 'assets'), exist_ok=True)
     with zipfile.ZipFile(os.path.join(out, 'assets', 'clang-kit.zip'), 'w', zipfile.ZIP_DEFLATED) as kit:
         for path, data in sorted(files.items()):
