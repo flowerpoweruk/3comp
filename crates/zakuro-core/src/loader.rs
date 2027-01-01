@@ -28,7 +28,16 @@ fn same_game(title_id: u64, program_id: u64) -> bool {
 /// runs the title with the update at path, when it is the title's, and
 /// says whether it is.
 pub fn attach_update(title: &mut Title, path: &std::path::Path) -> bool {
-    match zakuro_fs::Update::load(path) {
+    attach_update_range(title, path, None)
+}
+
+/// runs the title with the update at path (or byte slice `range` inside it), when it is the title's.
+pub fn attach_update_range(title: &mut Title, path: &std::path::Path, range: Option<(u64, u64)>) -> bool {
+    let loaded = match range {
+        Some((offset, len)) => zakuro_fs::Update::load_range(path, offset, len),
+        None => zakuro_fs::Update::load(path),
+    };
+    match loaded {
         Ok(update) if same_game(update.title_id, title.program_id()) => {
             log::info!("the update to v{} from {}", zakuro_fs::version_name(update.version), path.display());
             title.attach_update(update);
@@ -70,19 +79,27 @@ pub fn is_dlc_of(title_id: u64, program_id: u64) -> bool {
     title_id as u32 == unique
 }
 
-/// the DLC at paths that is the title's.
-fn load_dlc(title: &Title, paths: &[std::path::PathBuf]) -> Vec<zakuro_fs::Dlc> {
+/// the DLC at paths (and optional container byte ranges) that is the title's.
+fn load_dlc(
+    title: &Title,
+    paths: &[std::path::PathBuf],
+    ranges: &[(std::path::PathBuf, u64, u64)],
+) -> Vec<zakuro_fs::Dlc> {
     let mut found = Vec::new();
-    for path in paths {
-        match zakuro_fs::Dlc::load(path) {
-            Ok(dlc) if is_dlc_of(dlc.title_id, title.program_id()) => {
-                let held = dlc.contents.iter().filter(|content| content.offset.is_some()).count();
-                log::info!("DLC v{} from {}, {held} of its {} contents", zakuro_fs::version_name(dlc.version), path.display(), dlc.contents.len());
-                found.push(dlc);
-            }
-            Ok(dlc) => log::warn!("{} is DLC of {:016X}, not this game, it is left out", path.display(), dlc.title_id),
-            Err(error) => log::warn!("the DLC {} can't be read, {error}, playing without it", path.display()),
+    let mut push = |path: &std::path::Path, loaded: Result<zakuro_fs::Dlc, zakuro_fs::FsError>| match loaded {
+        Ok(dlc) if is_dlc_of(dlc.title_id, title.program_id()) => {
+            let held = dlc.contents.iter().filter(|content| content.offset.is_some()).count();
+            log::info!("DLC v{} from {}, {held} of its {} contents", zakuro_fs::version_name(dlc.version), path.display(), dlc.contents.len());
+            found.push(dlc);
         }
+        Ok(dlc) => log::warn!("{} is DLC of {:016X}, not this game, it is left out", path.display(), dlc.title_id),
+        Err(error) => log::warn!("the DLC {} can't be read, {error}, playing without it", path.display()),
+    };
+    for path in paths {
+        push(path, zakuro_fs::Dlc::load(path));
+    }
+    for (path, offset, len) in ranges {
+        push(path, zakuro_fs::Dlc::load_range(path, *offset, *len));
     }
     found
 }
@@ -92,11 +109,17 @@ fn load_dlc(title: &Title, paths: &[std::path::PathBuf]) -> Vec<zakuro_fs::Dlc> 
 const STACK_TOP: u32 = SHARED_MEMORY_VADDR;
 
 pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<System, LoadError> {
-    let mut title = Title::load(path)?;
+    let mut title = match config.rom_range {
+        Some((offset, len)) => Title::load_range(path, offset, len)?,
+        None => Title::load(path)?,
+    };
     log::info!("loaded {}", title.describe());
-    let updated = config.update.as_ref().is_some_and(|update| attach_update(&mut title, update));
+    let updated = config
+        .update
+        .as_ref()
+        .is_some_and(|update| attach_update_range(&mut title, update, config.update_range));
     crate::mods::lay(&mut title, config.data_dir.as_deref())?;
-    let dlc = load_dlc(&title, &config.dlc);
+    let dlc = load_dlc(&title, &config.dlc, &config.dlc_ranges);
 
     let exheader = &title.exheader;
     let region = match exheader.memory_type {

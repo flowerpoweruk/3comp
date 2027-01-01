@@ -238,6 +238,9 @@ try {
         # the picker's compatibility rating reads Zakuro's list as it is (Compat.java)
         New-Item -ItemType Directory -Force "$work/assets/compat" | Out-Null
         Copy-Item -LiteralPath "$repo/COMPATIBILITY.md" -Destination "$work/assets/compat/COMPATIBILITY.md"
+        # the standalone game APK template (android/standalone/), patched on-device per game (StandaloneApkBuilder.java)
+        Invoke-Tool "$tools/aapt2.exe" @('compile','--dir',"$repo/android/standalone/res",'-o',"$work/standalone-resources.zip")
+        Invoke-Tool "$tools/aapt2.exe" @('link','-o',"$work/assets/standalone-template.apk",'--manifest',"$repo/android/standalone/AndroidManifest.xml",'-I',$androidJar,"$work/standalone-resources.zip")
     }
     Invoke-Tool "$JavaHome/bin/jar.exe" @('--update','--file',"$work/unsigned.apk",'--no-manifest',
         '--no-compress','-C',"$work/dex",'classes.dex','-C',$work,'lib','-C',$work,'assets')
@@ -313,6 +316,7 @@ try {
                 'assets/licenses/THIRD_PARTY_NOTICES.md','assets/compat/COMPATIBILITY.md')
             $allowedAssets += 'assets/licenses/MENU-MUSIC.txt'
             $allowedAssets += 'assets/cheats/3ds.json'
+            $allowedAssets += 'assets/standalone-template.apk'
             if ('lib/arm64-v8a/libcia3ds.so' -notin $entries) { throw 'Update decryption missing: libcia3ds.so' }
             foreach ($folder in $pickerAssetFolders) {
                 $allowedAssets += @(Get-ChildItem -File -LiteralPath "$repo/android/exalt/assets/$folder" | ForEach-Object { "assets/$folder/$($_.Name)" })

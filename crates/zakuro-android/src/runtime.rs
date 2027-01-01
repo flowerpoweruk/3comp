@@ -1213,11 +1213,23 @@ pub fn run(app: &AndroidApp) -> Result<Ended, String> {
                 request_wait_idle: settings.request_wait_idle,
                 interpolate: settings.interpolate_on_main(second.is_some()) && s.shared,
                 data_dir: Some(launch.data.clone()),
+                rom_range: launch.game_range,
                 // DLC CIAs ExaltDS's setup put beside the game: launch.game is <version>/game/game.3ds, the DLC
-                // is in <version>/dlc
-                dlc: launch.game.parent().and_then(std::path::Path::parent).map(|version| dlc_files(&version.join("dlc"))).unwrap_or_default(),
-                // the update ExaltSetup installed, which the game's code was built from (ExaltSetup.installedUpdate)
-                update: Some(launch.data.join(INSTALLED_UPDATE)).filter(|path| path.is_file()),
+                // is in <version>/dlc; standalone APKs may also embed DLC uncompressed inside the APK itself.
+                dlc: if launch.game_range.is_some() {
+                    Vec::new()
+                } else {
+                    launch.game.parent().and_then(std::path::Path::parent).map(|version| dlc_files(&version.join("dlc"))).unwrap_or_default()
+                },
+                dlc_ranges: launch.dlc_embedded.iter().cloned().collect(),
+                // the update ExaltSetup installed, which the game's code was built from (ExaltSetup.installedUpdate),
+                // or an update CIA embedded inside a standalone APK.
+                update: launch
+                    .update_embedded
+                    .as_ref()
+                    .map(|(path, _, _)| path.clone())
+                    .or_else(|| Some(launch.data.join(INSTALLED_UPDATE)).filter(|path| path.is_file())),
+                update_range: launch.update_embedded.as_ref().map(|(_, offset, len)| (*offset, *len)),
                 hardware_renderer: settings.hardware_renderer,
                 gles: settings.gles_renderer,
                 texture_packs: launch.texture_packs,

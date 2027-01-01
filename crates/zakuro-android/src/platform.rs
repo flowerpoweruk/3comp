@@ -130,7 +130,7 @@ fn with_activity<T>(
     let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) }.map_err(|e| e.to_string())?;
     let mut env = vm.attach_current_thread().map_err(|e| e.to_string())?;
     let activity = unsafe { JObject::from_raw(app.activity_as_ptr().cast()) };
-    let result = env.with_local_frame(32, |env| f(env, &activity));
+    let result = env.with_local_frame(64, |env| f(env, &activity));
     if env.exception_check().unwrap_or(false) {
         let _ = env.exception_describe();
         let _ = env.exception_clear();
@@ -171,14 +171,49 @@ fn card_roots(app: &AndroidApp) -> Result<Vec<PathBuf>, String> {
 
 pub struct Launch {
     pub game: PathBuf,
+    /// When the ROM is stored uncompressed inside the standalone APK (`sourceDir`), its `(offset, len)` range.
+    pub game_range: Option<(u64, u64)>,
     pub code: PathBuf,
     pub data: PathBuf,
+    /// Optional update CIA embedded inside the standalone APK as `(apk_path, offset, len)`.
+    pub update_embedded: Option<(PathBuf, u64, u64)>,
+    /// Optional DLC CIA embedded inside the standalone APK as `(apk_path, offset, len)`.
+    pub dlc_embedded: Option<(PathBuf, u64, u64)>,
     pub texture_packs: bool,
     pub resolution: u32,
     pub advanced: crate::settings::Advanced,
     pub driver: Option<crate::driver::DriverSpec>,
     /// whether Naga's Tear is switched on for this game, so Recall Fate saves its battles
     pub recall_fate: bool,
+}
+
+fn intent_path_extra(env: &mut JNIEnv<'_>, intent: &JObject<'_>, name: &str) -> jni::errors::Result<PathBuf> {
+    let key = env.new_string(name)?;
+    let value = env
+        .call_method(
+            intent,
+            "getStringExtra",
+            "(Ljava/lang/String;)Ljava/lang/String;",
+            &[JValue::Object(&key)],
+        )?
+        .l()?;
+    if value.is_null() {
+        return Ok(PathBuf::new());
+    }
+    let value = JString::from(value);
+    let value: String = env.get_string(&value)?.into();
+    Ok(PathBuf::from(value))
+}
+
+fn intent_long_extra(env: &mut JNIEnv<'_>, intent: &JObject<'_>, name: &str) -> jni::errors::Result<i64> {
+    let key = env.new_string(name)?;
+    env.call_method(
+        intent,
+        "getLongExtra",
+        "(Ljava/lang/String;J)J",
+        &[JValue::Object(&key), JValue::Long(-1)],
+    )?
+    .j()
 }
 
 pub fn launch(app: &AndroidApp) -> Result<Launch, String> {
@@ -200,31 +235,30 @@ pub fn launch(app: &AndroidApp) -> Result<Launch, String> {
         driver_dir,
         driver_name,
         hooks,
+        source_apk,
+        game_range,
+        update_embedded,
+        dlc_embedded,
         recall_fate,
     ) = with_activity(app, |env, activity| {
         let intent = env
             .call_method(activity, "getIntent", "()Landroid/content/Intent;", &[])?
             .l()?;
-        let mut extra = |name: &str| -> jni::errors::Result<PathBuf> {
-            let key = env.new_string(name)?;
-            let value = env
-                .call_method(
-                    &intent,
-                    "getStringExtra",
-                    "(Ljava/lang/String;)Ljava/lang/String;",
-                    &[JValue::Object(&key)],
-                )?
-                .l()?;
-            if value.is_null() {
-                return Ok(PathBuf::new());
-            }
-            let value = JString::from(value);
-            let value: String = env.get_string(&value)?.into();
-            Ok(PathBuf::from(value))
-        };
-        let paths = (extra("game")?, extra("code")?, extra("data")?);
-        let driver_dir = extra("driver_dir")?;
-        let driver_name = extra("driver_name")?;
+        let paths = (
+            intent_path_extra(env, &intent, "game")?,
+            intent_path_extra(env, &intent, "code")?,
+            intent_path_extra(env, &intent, "data")?,
+        );
+        let driver_dir = intent_path_extra(env, &intent, "driver_dir")?;
+        let driver_name = intent_path_extra(env, &intent, "driver_name")?;
+        let update_file = intent_path_extra(env, &intent, "update_file")?;
+        let dlc_file = intent_path_extra(env, &intent, "dlc_file")?;
+        let game_offset = intent_long_extra(env, &intent, "game_offset")?;
+        let game_length = intent_long_extra(env, &intent, "game_length")?;
+        let update_offset = intent_long_extra(env, &intent, "update_offset")?;
+        let update_length = intent_long_extra(env, &intent, "update_length")?;
+        let dlc_offset = intent_long_extra(env, &intent, "dlc_offset")?;
+        let dlc_length = intent_long_extra(env, &intent, "dlc_length")?;
         let info = env
             .call_method(
                 activity,
@@ -234,9 +268,18 @@ pub fn launch(app: &AndroidApp) -> Result<Launch, String> {
             )?
             .l()?;
         let hooks = env
-            .get_field(info, "nativeLibraryDir", "Ljava/lang/String;")?
+            .get_field(&info, "nativeLibraryDir", "Ljava/lang/String;")?
             .l()?;
         let hooks: String = env.get_string(&JString::from(hooks))?.into();
+        let source_dir = env
+            .get_field(&info, "sourceDir", "Ljava/lang/String;")?
+            .l()?;
+        let source_apk = if source_dir.is_null() {
+            PathBuf::new()
+        } else {
+            let s: String = env.get_string(&JString::from(source_dir))?.into();
+            PathBuf::from(s)
+        };
         let key = env.new_string("texture_packs")?;
         let texture_packs = env
             .call_method(
@@ -271,6 +314,12 @@ pub fn launch(app: &AndroidApp) -> Result<Launch, String> {
             env.get_string(&JString::from(value))?.into()
         };
         let recall_fate = env.call_method(activity, "recallFate", "()Z", &[])?.z()?;
+        let game_range = (game_offset >= 0 && game_length > 0)
+            .then_some((game_offset as u64, game_length as u64));
+        let update_embedded = (!update_file.as_os_str().is_empty() && update_offset >= 0 && update_length > 0)
+            .then_some((update_file, update_offset as u64, update_length as u64));
+        let dlc_embedded = (!dlc_file.as_os_str().is_empty() && dlc_offset >= 0 && dlc_length > 0)
+            .then_some((dlc_file, dlc_offset as u64, dlc_length as u64));
         Ok((
             paths.0,
             paths.1,
@@ -281,6 +330,10 @@ pub fn launch(app: &AndroidApp) -> Result<Launch, String> {
             driver_dir,
             driver_name,
             PathBuf::from(hooks),
+            source_apk,
+            game_range,
+            update_embedded,
+            dlc_embedded,
             recall_fate,
         ))
     })?;
@@ -291,7 +344,7 @@ pub fn launch(app: &AndroidApp) -> Result<Launch, String> {
             &driver_dir,
             &driver_name.to_string_lossy(),
             &internal,
-            hooks,
+            hooks.clone(),
         )?)
     } else {
         None
@@ -305,28 +358,59 @@ pub fn launch(app: &AndroidApp) -> Result<Launch, String> {
         Ok(cards) => roots.extend(cards),
         Err(error) => log::warn!("the app's folders on other storage: {error}"),
     }
-    let game = crate::transform::owned_path(&game, &roots)?;
     let data = crate::transform::owned_path(&data, &roots)?;
-    // Executable imports must stay in private internal storage.
+    // Executable code must stay in private internal storage or the APK's verified nativeLibraryDir.
     let code = if advanced.aot {
-        crate::transform::owned_path(&code, &[internal])?
+        crate::transform::owned_path(&code, &[internal, hooks])?
     } else {
         code
     };
-    if !game.is_dir()
-        || !data.is_dir()
+    if !data.is_dir()
         || (advanced.aot && (!code.is_file() || code.extension().is_none_or(|s| s != "so")))
     {
-        return Err("game/data must be directories and code must be a .so file".into());
+        return Err("data must be a directory and code must be a .so file".into());
     }
-    let rom = crate::transform::owned_path(&game.join("game.3ds"), &roots)?;
-    if !rom.starts_with(&game) || !rom.is_file() {
-        return Err("game/game.3ds must be a regular ROM file".into());
-    }
+    let apk_root = (!source_apk.as_os_str().is_empty())
+        .then(|| source_apk.canonicalize().ok())
+        .flatten();
+    let check_apk_asset = |path: &PathBuf| -> Result<PathBuf, String> {
+        let expected = apk_root.as_ref().ok_or("standalone APK path unavailable")?;
+        let resolved = path
+            .canonicalize()
+            .map_err(|e| format!("cannot resolve standalone APK path {}: {e}", path.display()))?;
+        if &resolved != expected || !resolved.is_file() {
+            return Err("embedded asset path must be this app's own APK".into());
+        }
+        Ok(resolved)
+    };
+    let rom = if game_range.is_some() {
+        check_apk_asset(&game)?
+    } else {
+        let game_dir = crate::transform::owned_path(&game, &roots)?;
+        if !game_dir.is_dir() {
+            return Err("game/data must be directories and code must be a .so file".into());
+        }
+        let rom = crate::transform::owned_path(&game_dir.join("game.3ds"), &roots)?;
+        if !rom.starts_with(&game_dir) || !rom.is_file() {
+            return Err("game/game.3ds must be a regular ROM file".into());
+        }
+        rom
+    };
+    let update_embedded = match update_embedded {
+        Some((path, offset, len)) => Some((check_apk_asset(&path)?, offset, len)),
+        None => None,
+    };
+    let dlc_embedded = match dlc_embedded {
+        Some((path, offset, len)) => Some((check_apk_asset(&path)?, offset, len)),
+        None => None,
+    };
     Ok(Launch {
         game: rom,
+        game_range,
         code,
         data,
+        update_embedded,
+        dlc_embedded,
         texture_packs,
         resolution,
         advanced,

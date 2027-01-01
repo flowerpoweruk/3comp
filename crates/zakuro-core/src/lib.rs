@@ -68,8 +68,14 @@ pub struct Config {
     pub texture_packs: bool,
     /// the title's update, an update's CIA, whose code and data it runs.
     pub update: Option<std::path::PathBuf>,
+    /// optional `(offset, len)` byte slice when the ROM path points to a container (e.g. a standalone APK).
+    pub rom_range: Option<(u64, u64)>,
+    /// optional `(offset, len)` byte slice when `update` points to a container (e.g. a standalone APK).
+    pub update_range: Option<(u64, u64)>,
     /// the title's downloadable content, DLC CIAs.
     pub dlc: Vec<std::path::PathBuf>,
+    /// container-embedded DLC CIAs as `(container_path, offset, len)`.
+    pub dlc_ranges: Vec<(std::path::PathBuf, u64, u64)>,
     /// the enhancements turned on, by name, for each title by its id.
     pub enhancements: std::collections::BTreeMap<u64, Vec<String>>,
     /// how many times the console's resolution the host's GPU draws at.
@@ -138,7 +144,10 @@ impl Default for Config {
             gles: false,
             texture_packs: true,
             update: None,
+            rom_range: None,
+            update_range: None,
             dlc: Vec::new(),
+            dlc_ranges: Vec::new(),
             enhancements: std::collections::BTreeMap::new(),
             resolution: 1,
             half_res_bottom: false,

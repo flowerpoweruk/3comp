@@ -140,7 +140,11 @@ public final class Game extends NativeActivity {
     void relaunch(boolean clearShaders) {
         String id=getIntent().getStringExtra("game_id");
         android.content.Intent next=new android.content.Intent(getIntent()).putExtra(CLEAR_SHADERS, clearShaders);
-        try { GameSettings.load(this,id).apply(next,GameImport.active(this,id)); restartFrom(next); }
+        try {
+            java.io.File version = StandaloneApp.is(this) ? StandaloneApp.ensurePrepared(this) : GameImport.active(this,id);
+            GameSettings.load(this,id).apply(next,version);
+            restartFrom(next);
+        }
         catch(Exception e) { showNativeMessage(e.getMessage()); nativeCommand(RESUME); }
     }
     /**
@@ -181,18 +185,25 @@ public final class Game extends NativeActivity {
         finish();
     }
     /**
-     * Starts the game again from its saved settings. In the app the picker does it (EXTRA_RESTART): it waits for this
-     * game to close, ends the process and starts the game anew. Without a picker (the plain flavor) the start is made
-     * once this activity is destroyed.
+     * Starts the game again from its saved settings. In 3comp the picker does it (EXTRA_RESTART); in a
+     * standalone game APK StandaloneLauncher handles the clean process restart; without a picker (the plain
+     * flavor) the start is made once this activity is destroyed.
      */
     private void restartFrom(android.content.Intent next) {
         if (!exalt) { pendingRestart = next; finish(); return; }
+        if (StandaloneApp.is(this)) {
+            leaveFor(new android.content.Intent(this, StandaloneLauncher.class)
+                    .putExtra(StandaloneLauncher.EXTRA_RESTART, true)
+                    .putExtra(CLEAR_SHADERS, next.getBooleanExtra(CLEAR_SHADERS, false)));
+            return;
+        }
         String id = next.getStringExtra("game_id");
         leaveFor(new android.content.Intent(this, GamePicker.class).putExtra(GamePicker.EXTRA_LAUNCH, id).putExtra(GamePicker.EXTRA_RESTART, id)
                 .putExtra(CLEAR_SHADERS, next.getBooleanExtra(CLEAR_SHADERS, false)));
     }
     void confirmQuit() {
-        confirm(new AlertDialog.Builder(this,palette.dialogTheme()).setTitle("Quit 3comp?").setMessage("Unsaved progress is lost. In-game saves and save states are kept.")
+        String title = StandaloneApp.is(this) ? "Quit " + StandaloneApp.label(this) + "?" : "Quit 3comp?";
+        confirm(new AlertDialog.Builder(this,palette.dialogTheme()).setTitle(title).setMessage("Unsaved progress is lost. In-game saves and save states are kept.")
                 .setPositiveButton("Quit",(d,w) -> { nativeCommand(EXIT); finishAndRemoveTask(); }).setNegativeButton("Cancel",null)
                 .setOnDismissListener(d -> nativeCommand(RESUME)));
     }

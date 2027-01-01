@@ -22,11 +22,13 @@ public final class ExaltHome extends Activity {
     static final String EXTRA_GAME = "emblem_game";
     /** With EXTRA_GAME: update the game's code at once (the picker's Update the game's code window). */
     static final String EXTRA_REBUILD = "emblem_rebuild";
+    /** With EXTRA_GAME: build and sign a standalone APK for the game at once. */
+    static final String EXTRA_BUILD_APK = "emblem_build_apk";
     /** With no game, the page sets up every game of a folder (BatchSetup) instead of one. */
     static final String EXTRA_BATCH = "emblem_batch";
     // SetupWizard's pickers use 1, 4, 7, 8 and 9
     // apart from SetupWizard's PICK_ requests: the same activity receives both
-    private static final int EXPORT_SAVES = 2, RESTORE_SAVES = 3, IMPORT_AZAHAR = 5, IMPORT_FILE = 6, INSTALL_UPDATE = 11;
+    private static final int EXPORT_SAVES = 2, RESTORE_SAVES = 3, IMPORT_AZAHAR = 5, IMPORT_FILE = 6, INSTALL_UPDATE = 11, EXPORT_APK = 12;
     private TextView heading, status;
     private ProgressBar progress;
     private LinearLayout actions;
@@ -60,6 +62,7 @@ public final class ExaltHome extends Activity {
         build();
         Work.attach(workPage, pageKey());
         if (state == null && id != null && getIntent().getBooleanExtra(EXTRA_REBUILD, false) && !busy && codeOutdated()) rebuild();
+        if (state == null && id != null && getIntent().getBooleanExtra(EXTRA_BUILD_APK, false) && !busy) buildStandaloneApk(id);
     }
 
     @Override protected void onResume() {
@@ -236,7 +239,24 @@ public final class ExaltHome extends Activity {
                         : "Ready.");
             }
             if (outdated) actions.addView(button("Update the game's code", true, v -> rebuild()));
-            else if (!unfinished) actions.addView(button("Play", true, v -> { EmblemGames.setLaunchFailed(this, id, false); play(); }));
+            else if (!unfinished) {
+                java.io.File builtApk = StandaloneApkBuilder.existingApk(this, id);
+                String standalonePkg = StandaloneApp.packageName(id);
+                boolean standaloneInstalled = StandaloneApkBuilder.isInstalled(this, standalonePkg);
+                if (standaloneInstalled) {
+                    actions.addView(button("Launch standalone app", true, v -> launchStandaloneApp(id)));
+                    if (builtApk != null) actions.addView(button("Reinstall standalone APK", false, v -> installStandaloneApk(id)));
+                } else if (builtApk != null) {
+                    actions.addView(button("Install standalone APK", true, v -> installStandaloneApk(id)));
+                } else {
+                    actions.addView(button("Build standalone APK", true, v -> buildStandaloneApk(id)));
+                }
+                if (builtApk != null) {
+                    actions.addView(button("Rebuild standalone APK", false, v -> buildStandaloneApk(id)));
+                    actions.addView(button("Save APK file…", false, v -> exportStandaloneApk(id)));
+                }
+                actions.addView(button("Play inside 3comp", false, v -> { EmblemGames.setLaunchFailed(this, id, false); play(); }));
+            }
             if (launchFailed && GameSettings.load(this, id).flag("custom_driver"))
                 actions.addView(button("Use system driver", false, v -> useSystemDriver()));
             if (unrecorded) actions.addView(button("Update the game's code (up to 15 minutes)", false, v -> rebuild()));
@@ -858,13 +878,113 @@ public final class ExaltHome extends Activity {
         run("Starting setup…", true, work -> {
             ExaltSetup.Result made = ExaltSetup.run(app, request, work);
             EmblemGames.Entry game = EmblemGames.entry(made.id);
-            StringBuilder text = new StringBuilder(game.name + " is set up. Play it here or from the game list; its menu (Back in game) "
-                    + "has the settings, mods and textures.");
+            StringBuilder text = new StringBuilder();
+            if (request.buildStandaloneApk) {
+                StandaloneApkBuilder.Result built = StandaloneApkBuilder.build(app, made.id, work);
+                text.append(game.name).append(" has been packaged as a standalone signed APK (")
+                        .append(built.packageName).append(", ")
+                        .append(String.format(java.util.Locale.ROOT, "%.1f MB", built.apkFile.length() / 1048576.0))
+                        .append("). Install it to play completely independently of 3comp, or save a copy of the APK.");
+            } else {
+                text.append(game.name).append(" is set up. Play it here or from the game list; its menu (Back in game) "
+                        + "has the settings, mods and textures.");
+            }
             if (request.naga && game.awakeningMods) text.append("\n\nNaga's Tear is on (experimental): you'll receive it the next time you enter the world map.");
             if (!made.notes.isEmpty()) text.append("\n\n").append(String.join("\n", made.notes));
             if (request.shaders) text.append("\n\n").append(precompile(app, made.id, work));
             return text.toString();
         });
+    }
+
+    /** Game ID awaiting SAF APK export (kept across wizard/page state). */
+    private String exportApkGameId;
+
+    /** Builds and signs a standalone APK for an already-compiled game. */
+    void buildStandaloneApk(String gameId) {
+        if (busy || gameId == null) return;
+        android.content.Context app = getApplicationContext();
+        run("Packaging standalone APK…", true, work -> {
+            work.activated(gameId);
+            StandaloneApkBuilder.Result built = StandaloneApkBuilder.build(app, gameId, work);
+            return "Standalone APK ready (" + built.packageName + ", "
+                    + String.format(java.util.Locale.ROOT, "%.1f MB", built.apkFile.length() / 1048576.0)
+                    + "). Press Install standalone APK to install it as an independent app.";
+        });
+    }
+
+    /** Prompts for unknown-app-sources permission if needed, then installs the standalone APK via PackageInstaller. */
+    void installStandaloneApk(String gameId) {
+        if (busy || gameId == null) return;
+        java.io.File apk = StandaloneApkBuilder.existingApk(this, gameId);
+        if (apk == null) {
+            Toast.makeText(this, "Build the standalone APK first.", Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (!ExaltUpdater.canInstall(this)) {
+            Palette.question(this, false)
+                    .setTitle("Allow app installs")
+                    .setMessage("Android needs permission for 3comp to install the standalone game APK on this device. Enable \"Allow from this source\", then tap Install standalone APK again.")
+                    .setPositiveButton("Open settings", (d, w) -> ExaltUpdater.openInstallSettings(this))
+                    .setNegativeButton("Cancel", null)
+                    .show();
+            return;
+        }
+        String pkg = StandaloneApp.packageName(gameId);
+        String label = EmblemGames.shownName(this, gameId);
+        Toast.makeText(this, "Preparing installer for " + label + "…", Toast.LENGTH_SHORT).show();
+        android.content.Context app = getApplicationContext();
+        new Thread(() -> {
+            try {
+                StandaloneApkBuilder.install(app, apk, pkg, error -> runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    if (error == null) {
+                        Toast.makeText(this, label + " installed! It now appears as its own app.", Toast.LENGTH_LONG).show();
+                        if (wizard != null) wizard.returned();
+                        else if (status != null) { status.setText(label + " installed as " + pkg + "."); refresh(); }
+                    } else {
+                        Toast.makeText(this, "Install did not complete: " + error, Toast.LENGTH_LONG).show();
+                        if (status != null) status.setText("Install did not complete: " + error);
+                    }
+                }));
+            } catch (Exception e) {
+                String msg = e.getMessage() == null ? e.toString() : e.getMessage();
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed()) Toast.makeText(this, "Install failed: " + msg, Toast.LENGTH_LONG).show();
+                });
+            }
+        }, "standalone-apk-install").start();
+    }
+
+    /** Launches the already-installed standalone game APK. */
+    void launchStandaloneApp(String gameId) {
+        if (gameId == null) return;
+        String pkg = StandaloneApp.packageName(gameId);
+        if (!StandaloneApkBuilder.launchInstalled(this, pkg)) {
+            Toast.makeText(this, "Standalone app is not installed yet.", Toast.LENGTH_LONG).show();
+            if (wizard != null) wizard.returned();
+            else refresh();
+        }
+    }
+
+    /** Opens a Storage Access Framework picker to save a copy of the signed standalone APK. */
+    void exportStandaloneApk(String gameId) {
+        if (busy || gameId == null) return;
+        java.io.File apk = StandaloneApkBuilder.existingApk(this, gameId);
+        if (apk == null) {
+            Toast.makeText(this, "Build the standalone APK first.", Toast.LENGTH_LONG).show();
+            return;
+        }
+        exportApkGameId = gameId;
+        String fileName = StandaloneApp.apkFileName(EmblemGames.shownName(this, gameId), gameId);
+        Intent create = new Intent(Intent.ACTION_CREATE_DOCUMENT)
+                .addCategory(Intent.CATEGORY_OPENABLE)
+                .setType("application/vnd.android.package-archive")
+                .putExtra(Intent.EXTRA_TITLE, fileName);
+        try {
+            startActivityForResult(create, EXPORT_APK);
+        } catch (android.content.ActivityNotFoundException e) {
+            Toast.makeText(this, "No file picker is available.", Toast.LENGTH_LONG).show();
+        }
     }
 
     /** Sets up the ticked games of a folder one after another, with their progress on the folder's page. */
@@ -895,6 +1015,21 @@ public final class ExaltHome extends Activity {
         if (data.getClipData() != null) for (int i = 0; i < data.getClipData().getItemCount(); i++) uris.add(data.getClipData().getItemAt(i).getUri());
         else if (data.getData() != null) uris.add(data.getData());
         if (uris.isEmpty()) return;
+        if (request == EXPORT_APK) {
+            String targetId = exportApkGameId != null ? exportApkGameId : id;
+            exportApkGameId = null;
+            if (targetId == null) return;
+            java.io.File apk = StandaloneApkBuilder.existingApk(this, targetId);
+            if (apk == null) { Toast.makeText(this, "Standalone APK file not found.", Toast.LENGTH_LONG).show(); return; }
+            Uri dest = uris.get(0);
+            android.content.Context app = getApplicationContext();
+            run("Exporting APK…", work -> {
+                work.activated(targetId);
+                StandaloneApkBuilder.exportToUri(app, apk, dest, work);
+                return "Standalone APK saved (" + String.format(java.util.Locale.ROOT, "%.1f MB", apk.length() / 1048576.0) + ").";
+            });
+            return;
+        }
         if (batch != null) {
             if (request != BatchSetup.PICK_LIBRARY) return;
             try { getContentResolver().takePersistableUriPermission(uris.get(0), Intent.FLAG_GRANT_READ_URI_PERMISSION); }

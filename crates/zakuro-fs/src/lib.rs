@@ -118,15 +118,18 @@ impl FsError {
     }
 }
 
-/// a memory-mapped ROM file. Games are up to 4 GiB, so nothing is read eagerly.
+/// a memory-mapped ROM file (or a byte range inside a container such as a standalone APK).
+/// Games are up to 4 GiB, so nothing is read eagerly.
 pub struct RomImage {
     path: PathBuf,
     map: Mmap,
+    start: usize,
+    len: usize,
 }
 
 impl std::fmt::Debug for RomImage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RomImage").field("path", &self.path).field("len", &self.map.len()).finish()
+        f.debug_struct("RomImage").field("path", &self.path).field("len", &self.len).finish()
     }
 }
 
@@ -137,12 +140,58 @@ impl RomImage {
         RomImage::from_file(file, path)
     }
 
+    /// Maps `[offset .. offset + len)` of a container file (for example, an uncompressed ROM or CIA
+    /// entry inside a standalone Android APK) without copying it to disk.
+    pub fn open_range(path: impl AsRef<Path>, offset: u64, len: u64) -> Result<RomImage, FsError> {
+        let path = path.as_ref().to_path_buf();
+        let file = std::fs::File::open(&path)?;
+        RomImage::from_file_range(file, path, offset, len)
+    }
+
     /// an open file, for one that can't be opened by its path (a document
     /// Android's file picker gave), path is only what it is called.
     pub fn from_file(file: std::fs::File, path: PathBuf) -> Result<RomImage, FsError> {
         // SAFETY: the ROM is a regular file we only ever read.
         let map = unsafe { Mmap::map(&file)? };
-        Ok(RomImage { path, map })
+        let len = map.len();
+        Ok(RomImage { path, map, start: 0, len })
+    }
+
+    /// Maps `[offset .. offset + len)` from an already-open file, rounding the mmap offset down to
+    /// a 64 KiB boundary so it satisfies 4 KiB, 16 KiB and 64 KiB host page sizes alike.
+    pub fn from_file_range(
+        file: std::fs::File,
+        path: PathBuf,
+        offset: u64,
+        len: u64,
+    ) -> Result<RomImage, FsError> {
+        const PAGE_ALIGN: u64 = 65536;
+        let file_len = file.metadata()?.len();
+        let end = offset.checked_add(len).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "ROM range overflows u64")
+        })?;
+        if end > file_len {
+            return Err(FsError::Truncated {
+                offset: offset.min(usize::MAX as u64) as usize,
+                len: file_len.min(usize::MAX as u64) as usize,
+            });
+        }
+        let aligned = offset & !(PAGE_ALIGN - 1);
+        let start = (offset - aligned) as usize;
+        let len_usize = usize::try_from(len).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "ROM range exceeds address space")
+        })?;
+        let map_len = start.checked_add(len_usize).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "ROM range exceeds address space")
+        })?;
+        // SAFETY: the backing container file is a regular read-only file (such as an installed APK).
+        let map = unsafe {
+            memmap2::MmapOptions::new()
+                .offset(aligned)
+                .len(map_len)
+                .map(&file)?
+        };
+        Ok(RomImage { path, map, start, len: len_usize })
     }
 
     pub fn path(&self) -> &Path {
@@ -150,15 +199,15 @@ impl RomImage {
     }
 
     pub fn data(&self) -> &[u8] {
-        &self.map
+        &self.map[self.start..self.start + self.len]
     }
 
     pub fn len(&self) -> usize {
-        self.map.len()
+        self.len
     }
 
     pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
+        self.len == 0
     }
 }
 
@@ -198,7 +247,15 @@ pub struct Update {
 
 impl Update {
     pub fn load(path: impl AsRef<Path>) -> Result<Update, FsError> {
-        let image = Arc::new(RomImage::open(path)?);
+        Update::from_rom(RomImage::open(path)?)
+    }
+
+    pub fn load_range(path: impl AsRef<Path>, offset: u64, len: u64) -> Result<Update, FsError> {
+        Update::from_rom(RomImage::open_range(path, offset, len)?)
+    }
+
+    pub fn from_rom(image: RomImage) -> Result<Update, FsError> {
+        let image = Arc::new(image);
         if z3ds::detect(image.data()) {
             return Err(FsError::Compressed);
         }
@@ -232,6 +289,10 @@ pub struct Dlc {
 impl Dlc {
     pub fn load(path: impl AsRef<Path>) -> Result<Dlc, FsError> {
         Dlc::from_rom(RomImage::open(path)?)
+    }
+
+    pub fn load_range(path: impl AsRef<Path>, offset: u64, len: u64) -> Result<Dlc, FsError> {
+        Dlc::from_rom(RomImage::open_range(path, offset, len)?)
     }
 
     /// which DLC a file is, a compressed one too (Title::identify). of a compressed file only
@@ -280,6 +341,10 @@ impl Dlc {
 impl Title {
     pub fn load(path: impl AsRef<Path>) -> Result<Title, FsError> {
         Title::from_rom(RomImage::open(path)?)
+    }
+
+    pub fn load_range(path: impl AsRef<Path>, offset: u64, len: u64) -> Result<Title, FsError> {
+        Title::from_rom(RomImage::open_range(path, offset, len)?)
     }
 
     /// which title a file is, a compressed one too (z3ds), to look at and not to play: of a
@@ -653,5 +718,50 @@ mod addon_tests {
             assert_eq!(&window[at..at + file.data_size as usize], data);
         }
         std::fs::remove_file(path).unwrap();
+    }
+
+    /// A standalone APK stores the ROM, update and DLC uncompressed inside one container file.
+    /// Loading each by byte range works at both 16 KiB-aligned and arbitrary unaligned offsets.
+    #[test]
+    fn embedded_range_loads_game_update_and_dlc() {
+        let game_bytes = ncch(GAME, Some(&[1; 8]), &[("a.bin", b"game"), ("b.bin", b"base")]);
+        let update_bytes = cia(UPDATE, 0x0410, &[(0, Some(&ncch(UPDATE, Some(&[2; 12]), &[("a.bin", b"update")])))]);
+        let dlc_bytes = cia(DLC, 3, &[(0, Some(&ncch(DLC, None, &[("quests/1.bin", b"one")])))]);
+
+        let mut container = vec![0x55u8; 70_123]; // unaligned offset crossing a 64 KiB page boundary
+        let game_off = container.len() as u64;
+        container.extend_from_slice(&game_bytes);
+        // pad to a 16 KiB alignment for the update, like an aligned APK asset
+        while container.len() % 16384 != 0 {
+            container.push(0);
+        }
+        let update_off = container.len() as u64;
+        container.extend_from_slice(&update_bytes);
+        container.extend_from_slice(&[0xAA; 17]); // unaligned again for DLC
+        let dlc_off = container.len() as u64;
+        container.extend_from_slice(&dlc_bytes);
+        container.extend_from_slice(b"trailing central directory");
+
+        let apk = write("range", "standalone.apk", &container);
+        let mut title = Title::load_range(&apk, game_off, game_bytes.len() as u64).unwrap();
+        assert_eq!(title.program_id(), GAME);
+        assert_eq!(title.romfs_file("a.bin").as_deref(), Some(&b"game"[..]));
+
+        let update = Update::load_range(&apk, update_off, update_bytes.len() as u64).unwrap();
+        assert_eq!((update.title_id, update.version), (UPDATE, 0x0410));
+        title.attach_update(update);
+        assert_eq!(title.romfs_file("a.bin").as_deref(), Some(&b"update"[..]));
+        assert_eq!(title.romfs_file("b.bin").as_deref(), Some(&b"base"[..]));
+
+        let dlc = Dlc::load_range(&apk, dlc_off, dlc_bytes.len() as u64).unwrap();
+        assert_eq!((dlc.title_id, dlc.version), (DLC, 3));
+        assert!(dlc.romfs(0).is_some());
+
+        // Past-the-end ranges are rejected cleanly.
+        assert!(matches!(
+            RomImage::open_range(&apk, container.len() as u64 - 4, 16),
+            Err(FsError::Truncated { .. })
+        ));
+        std::fs::remove_file(apk).unwrap();
     }
 }

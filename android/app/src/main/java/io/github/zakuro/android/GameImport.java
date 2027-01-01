@@ -776,6 +776,11 @@ final class GameImport {
 
     static File active(android.content.Context context, String id) throws IOException {
         File version = pointed(context, id);
+        if (StandaloneApp.is(context)) {
+            if (!new File(version, "data").isDirectory())
+                throw new IOException("Standalone game data folder is missing");
+            return version;
+        }
         if (!new File(version, "game/game.3ds").isFile() || !arm64(new File(version, "code/title.so"))) {
             if (GameStorage.cardOut(version)) throw new IOException(GameStorage.CARD_OUT);
             throw new IOException("Imported files are missing; import this game again");

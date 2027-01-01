@@ -1291,6 +1291,11 @@ public final class GamePicker extends Activity implements DisplayManager.Display
             if (place == GameStorage.Place.INTERNAL && card) action(context, "Move to microSD card", () -> askMove(id, true));
             if (place == GameStorage.Place.CARD) action(context, "Move to Internal Storage", () -> askMove(id, false));
             action(context, "Add icon to launcher", () -> showNote(HomeShortcut.add(this, id)));
+            action(context, "Build standalone APK", () -> {
+                closeWindow();
+                startActivity(new Intent(this, ExaltHome.class).putExtra(ExaltHome.EXTRA_GAME, id).putExtra(ExaltHome.EXTRA_BUILD_APK, true));
+                finish();
+            });
             action(context, "Remove game", () -> menus.removeGame(id));
         }
     }

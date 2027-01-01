@@ -86,6 +86,7 @@ final class SetupWizard {
         for (ExaltSetup.Extra e : request.extras) { zips[uris.size()] = e.zip; uris.add(e.uri); }
         b.putParcelableArrayList("extras", uris); b.putBooleanArray("zips", zips);
         b.putBoolean("naga", request.naga); b.putBoolean("toCard", request.toCard); b.putBoolean("shaders", request.shaders);
+        b.putBoolean("buildStandaloneApk", request.buildStandaloneApk);
         b.putString("expected", request.expected); b.putString("hack", request.hack);
         if (game != null) b.putStringArray("game", new String[]{game.id, game.code, game.name});
         b.putString("gameProblem", gameProblem); b.putString("dlcProblem", dlcProblem);
@@ -106,6 +107,7 @@ final class SetupWizard {
         for (int i = 0; i < uris.size(); i++) w.request.extras.add(new ExaltSetup.Extra(uris.get(i), zips[i]));
         w.request.hack = b.getString("hack");
         w.request.naga = b.getBoolean("naga"); w.request.toCard = b.getBoolean("toCard"); w.request.shaders = b.getBoolean("shaders", true);
+        w.request.buildStandaloneApk = b.getBoolean("buildStandaloneApk", true);
         String[] g = b.getStringArray("game");
         if (g != null) w.game = EmblemGames.identified(g[0], g[1], g[2]);
         w.gameProblem = b.getString("gameProblem"); w.dlcProblem = b.getString("dlcProblem");
@@ -557,8 +559,13 @@ final class SetupWizard {
         row("Extras", names.isEmpty() ? "None" : String.join(", ", names));
         row("Storage", (request.toCard ? "microSD card" : "Internal storage")
                 + String.format(Locale.ROOT, ", about %.1f GB", ExaltSetup.Space.of(host, request).kept / 1e9));
+        if (request.buildStandaloneApk) {
+            row("Package", StandaloneApp.packageName(game.id));
+        }
         say("3comp builds the game's code for this device: about " + (request.update != null ? "20 minutes to an hour with an update"
                 : "5 to 15 minutes") + ". Keep 3comp open and the device charging." + (installed() ? " Your saves stay as they are." : ""));
+        content.addView(tick(new CheckBox(host), "Build standalone installable APK", request.buildStandaloneApk, on -> { request.buildStandaloneApk = on; show(); }));
+        say("Packages the recompiled game, its own launcher icon and its ROM into an independent signed Android APK you can install directly on this device without needing 3comp.");
         content.addView(tick(new CheckBox(host), "Precompile shaders", request.shaders, on -> request.shaders = on));
         say("After the build, 3comp prepares this device's graphics driver for the game: the shaders every game uses, and those "
                 + "of scenes already played here. A new scene still prepares its own the first time it appears. The shader cache "
@@ -595,10 +602,27 @@ final class SetupWizard {
         ready.setVisibility(View.VISIBLE);
         content.enter(true);
         notice(finishedText, look.cursor);
-        action("Add an icon to the home screen", v -> android.widget.Toast.makeText(host, HomeShortcut.add(host, finished), android.widget.Toast.LENGTH_LONG).show());
+        java.io.File apk = StandaloneApkBuilder.existingApk(host, finished);
+        String pkg = StandaloneApp.packageName(finished);
+        boolean appInstalled = StandaloneApkBuilder.isInstalled(host, pkg);
+        if (apk != null) {
+            action("Install standalone APK", v -> host.installStandaloneApk(finished));
+            action("Save APK file…", v -> host.exportStandaloneApk(finished));
+            if (appInstalled) action("Launch standalone app", v -> host.launchStandaloneApp(finished));
+        } else {
+            action("Build standalone APK", v -> host.buildStandaloneApk(finished));
+            action("Add an icon to the home screen", v -> android.widget.Toast.makeText(host, HomeShortcut.add(host, finished), android.widget.Toast.LENGTH_LONG).show());
+        }
         action("Saves, mods and settings", v -> host.openGamePage(finished));
         foot("Games", false, v -> host.games());
-        focus(null, foot("Play", true, v -> host.play(finished)));
+        if (apk != null) {
+            focus(null, foot(appInstalled ? "Launch app" : "Install APK", true, v -> {
+                if (appInstalled) host.launchStandaloneApp(finished);
+                else host.installStandaloneApk(finished);
+            }));
+        } else {
+            focus(null, foot("Play", true, v -> host.play(finished)));
+        }
     }
 
     private interface Toggle { void on(boolean v); }

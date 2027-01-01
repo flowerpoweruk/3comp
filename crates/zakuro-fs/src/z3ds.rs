@@ -138,7 +138,9 @@ impl Z3ds {
         let loaded = vec![false; self.frames.len()];
         let mut sparse = Sparse { dump: &mut self, map, loaded, bytes: 0 };
         sparse.load_headers()?;
-        Ok(RomImage { path, map: sparse.map.make_read_only()? })
+        let map = sparse.map.make_read_only()?;
+        let len = map.len();
+        Ok(RomImage { path, map, start: 0, len })
     }
 }
 

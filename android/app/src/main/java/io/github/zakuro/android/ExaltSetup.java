@@ -73,6 +73,8 @@ final class ExaltSetup {
         boolean toCard;
         /** Precompile the game's shaders (ShaderPrecompile) once it is installed. */
         boolean shaders = true;
+        /** Package and sign a standalone installable APK for this game once compiled. */
+        boolean buildStandaloneApk = true;
         /** Azahar's folder (a picked tree), searched for this game's save once it is installed (SaveTransfer.importAzahar); null: none. */
         Uri azahar;
         /** The key of the game being set up again (the file must be that game), or null to take whichever it is. */

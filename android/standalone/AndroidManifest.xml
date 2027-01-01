@@ -1,0 +1,27 @@
+<!-- Standalone 3DS game APK template compiled by aapt2 at build time and patched on-device
+     per game (package name, label, SavesProvider authority, versionCode, and adaptive/legacy icons).
+     All runtime classes remain in io.github.zakuro.android so JNI symbols match libzakuro_android.so. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="io.github.exaltds.standalone.template" android:versionCode="1" android:versionName="1.0.0">
+    <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="35" />
+    <uses-feature android:name="android.hardware.gamepad" android:required="false" />
+    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+    <uses-feature android:name="android.hardware.vulkan.version" android:version="0x00403000" android:required="true" />
+    <application android:label="__3COMP_GAME_LABEL__" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher" android:allowBackup="false" android:extractNativeLibs="true" android:isGame="true" android:theme="@style/Theme.StandaloneGame" android:hasCode="true">
+        <profileable android:shell="true" />
+        <activity android:name="io.github.zakuro.android.StandaloneLauncher" android:exported="true" android:launchMode="singleTask" android:screenOrientation="user" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density" android:theme="@style/Theme.StandaloneGame">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <provider android:name="io.github.zakuro.android.SavesProvider" android:authorities="io.github.exaltds.standalone.template.saves" android:exported="true" android:grantUriPermissions="true" android:permission="android.permission.MANAGE_DOCUMENTS">
+            <intent-filter><action android:name="android.content.action.DOCUMENTS_PROVIDER" /></intent-filter>
+        </provider>
+        <receiver android:name="io.github.zakuro.android.DebugSettings" android:exported="true" android:permission="android.permission.DUMP" />
+        <service android:name="io.github.zakuro.android.GameWarmup" android:exported="false" android:process=":game" />
+        <service android:name="io.github.zakuro.android.ShaderPrecompile$Worker" android:exported="false" android:process=":shaders" />
+        <activity android:name="io.github.zakuro.android.Game" android:exported="false" android:launchMode="singleTask" android:process=":game" android:screenOrientation="sensorLandscape" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|fontWeightAdjustment|locale|layoutDirection|grammaticalGender|touchscreen|colorMode">
+            <meta-data android:name="android.app.lib_name" android:value="zakuro_android" />
+        </activity>
+    </application>
+</manifest>

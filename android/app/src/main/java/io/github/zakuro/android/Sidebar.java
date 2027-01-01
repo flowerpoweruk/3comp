@@ -668,24 +668,27 @@ final class Sidebar {
         main.addView(check("New 3DS mode", s.flag("new_3ds"), on -> { s.values.put("new_3ds", on); save(); }));
         main.addView(divider());
 
+        boolean standalone = StandaloneApp.is(game);
         main.addView(label("App"));
-        if (Exalt.is(game) && ExaltTelemetry.available(game))
+        if (Exalt.is(game) && !standalone && ExaltTelemetry.available(game))
             main.addView(check("Share anonymous diagnostics", ExaltTelemetry.enabled(game), on -> {
                 ExaltTelemetry.setConsent(game, on);
                 game.telemetry(on);
             }));
         main.addView(row("Save diagnostic log", Glyph.Kind.LOG, v -> saveLog()));
-        if (ExaltUpdater.available(game)) main.addView(row("Check for updates", Glyph.Kind.UPDATE, v -> checkUpdate()));
+        if (!standalone && ExaltUpdater.available(game)) main.addView(row("Check for updates", Glyph.Kind.UPDATE, v -> checkUpdate()));
         main.addView(divider());
         main.addView(label("Game"));
         // no glyph of its own: a blank one keeps its text in line with the rows below
-        main.addView(withIcon(row("Rename game", v -> rename()), new ColorDrawable(Color.TRANSPARENT)));
+        if (!standalone) main.addView(withIcon(row("Rename game", v -> rename()), new ColorDrawable(Color.TRANSPARENT)));
         // restarted from here, not by Game.confirmRestart: switched mods have to be staged first
         main.addView(row("Restart game", Glyph.Kind.RESTART, v -> show(game.restartQuestion(ui())
                 .setPositiveButton("Restart", (d, w) -> restart(false, false)).setNegativeButton("Cancel", null).create(), true)));
-        main.addView(row("Return to game picker", Glyph.Kind.SWITCH, v -> { close(true); game.confirmPicker(); }));
-        main.addView(row("Set up the game again", Glyph.Kind.SETUP, v -> { close(true); game.confirmHome(); }));
-        Button quit = row("Quit 3comp", Glyph.Kind.QUIT, v -> { close(true); game.confirmQuit(); });
+        if (!standalone) {
+            main.addView(row("Return to game picker", Glyph.Kind.SWITCH, v -> { close(true); game.confirmPicker(); }));
+            main.addView(row("Set up the game again", Glyph.Kind.SETUP, v -> { close(true); game.confirmHome(); }));
+        }
+        Button quit = row(standalone ? "Quit " + StandaloneApp.label(game) : "Quit 3comp", Glyph.Kind.QUIT, v -> { close(true); game.confirmQuit(); });
         quit.setTextColor(look.danger());
         main.addView(quit);
     }
@@ -993,7 +996,7 @@ final class Sidebar {
         for (Exalt.Layer l : layers)
             modsList.addView(check(l.name, l.on, on -> { Exalt.setOn(game, id, l.name, on); modsChanged = true; refreshApply(); }));
         if (movieImport) return; // the import shows its progress there
-        boolean rebuild = Exalt.codePending(game, id);
+        boolean rebuild = !StandaloneApp.is(game) && Exalt.codePending(game, id);
         rebuildRow.setVisibility(rebuild ? View.VISIBLE : View.GONE);
         modsStatus.setText((layers.isEmpty() ? "No mods imported." : layers.size() + (layers.size() == 1 ? " mod." : " mods."))
                 + (rebuild ? "\nCode patches are active. Rebuilding for them is optional." : "")
@@ -1001,8 +1004,8 @@ final class Sidebar {
                 + (hasMovies() ? "\nHD movies: " + (ExaltMovies.installed(game, id) ? "installed" : "none") : ""));
     }
 
-    /** Whether HD movies know this game's movies (its entry says so). */
-    private boolean hasMovies() { return EmblemGames.hasHdMovies(id); }
+    /** Whether HD movies know this game's movies (its entry says so); omitted in standalone APKs without FFmpeg. */
+    private boolean hasMovies() { return !StandaloneApp.is(game) && EmblemGames.hasHdMovies(id); }
 
     private void recallFate() {
         if (!Exalt.is(game)) return;

@@ -23,7 +23,7 @@ import java.util.*;
  */
 final class Exalt {
     static final String PACKAGE = "io.github.exaltds";
-    static boolean is(Context c) { return PACKAGE.equals(c.getPackageName()); }
+    static boolean is(Context c) { return PACKAGE.equals(c.getPackageName()) || StandaloneApp.is(c); }
 
     // ---- colours of the performance overlay, drawn over the game (the screens' colours are Glass.Look's) ----
     static final int GOLD = 0xFFE2B455, GOLD_SOFT = 0x66E2B455;

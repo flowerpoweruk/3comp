@@ -14,6 +14,14 @@ Built first for two dual-screen handhelds, the **AYN Thor** and the **Retroid Po
 
 > **Status:** early. Every 3DS game should install and start, but most haven't been tested: see [Tested games and enhancements](#tested-games-and-enhancements).
 
+## Standalone Game APK Output (this fork)
+
+This fork extends 3comp so each recompiled `.3ds` / `.cci` / `.cia` game is packaged and signed on-device as a **standalone, installable Android APK** completely independent of 3comp:
+
+- **Own package name, label & launcher icon:** Deterministic package ID per game (`io.github.exaltds.game.t<title_id>`), game title from its SMDH metadata, adaptive + legacy launcher icons rendered from the 3DS HOME Menu icon, and an isolated `SavesProvider` authority (`<package>.saves`).
+- **Zero-copy ROM & native code packaging:** Bundles the Zakuro runtime libraries, the game's recompiled `lib/arm64-v8a/libtitle.so`, and the uncompressed 16 KiB-aligned ROM (plus optional update/DLC CIAs and active mods/textures) without the ~200 MB Clang compiler kit. At launch, the ROM/update/DLC are `mmap`'d directly from `base.apk` with zero duplicate storage.
+- **On-device APK Signature Scheme v2 signing & install:** Uses a persistent per-device RSA-2048 keystore (`files/signing/standalone.p12`) so rebuilt game APKs upgrade in place while keeping saves. Install directly via Android's `PackageInstaller` or save a copy of the `.apk` via **Save APK file…**. Once installed, the standalone game runs even if 3comp is uninstalled.
+
 ## The games
 
 ![The game picker on two screens: Fire Emblem Fates with its details and options on the top screen, and the library of cartridges on the touch screen](docs/screenshots/3comp-picker.jpg "The game picker on the AYN Thor: the chosen game on the top screen, your library on the touch screen")
